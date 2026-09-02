@@ -55,12 +55,13 @@ async function sha256Hex(message) {
  * { email, key_count, avg_dwell_ms, avg_flight_ms, avg_total_ms }.
  */
 export async function solvePow(sample, email, difficulty = 4) {
-  const payload = JSON.stringify(
-    Object.keys({ email, ...sample }).sort().reduce((acc, k) => {
-      acc[k] = ({ email, ...sample })[k]
-      return acc
-    }, {})
-  )
+  const payload =
+  `email=${email}` +
+  `|key_count=${sample.key_count}` +
+  `|avg_dwell_ms=${sample.avg_dwell_ms.toFixed(2)}` +
+  `|avg_flight_ms=${sample.avg_flight_ms.toFixed(2)}` +
+  `|avg_total_ms=${sample.avg_total_ms.toFixed(2)}`
+  
   const target = '0'.repeat(difficulty)
   let nonce = 0
   // Capped so a real browser never hangs noticeably (difficulty 4 ≈ tens of ms).
