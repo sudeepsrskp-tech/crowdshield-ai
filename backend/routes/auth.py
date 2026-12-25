@@ -1,48 +1,252 @@
 # routes/auth.py - Registration, login (with keystroke biometrics + PoW +
-# 6-hour auto-block on suspicious typing), logout, profile, password change.
+# 6-hour auto-block on suspicious typing or 3 failed passwords), logout, profile, password.
 
 from datetime import datetime, timedelta
-from flask import Blueprint, request, session, jsonify
+from flask import Blueprint, request, session, jsonify, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from db import query_db
+from db import get_db, query_db
 from config import Config
 import keystroke as ks
+import fraud_risk as fr
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+_SCHEMA_VERIFIED = False
 
 
-def _log_keystroke(user_id, email_attempt, event_type, sample, distance, suspicious, pow_hash, pow_nonce):
+def _ensure_keystroke_schema():
+    """Idempotently add extended biometric columns on live MySQL if missing."""
+    global _SCHEMA_VERIFIED
+    if _SCHEMA_VERIFIED or current_app.config.get("TESTING"):
+        return
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SHOW COLUMNS FROM users LIKE 'failed_login_attempts'")
+            if not cur.fetchone():
+                cur.execute("ALTER TABLE users ADD COLUMN failed_login_attempts INT NOT NULL DEFAULT 0 AFTER profile_complete")
+
+            cur.execute("SHOW COLUMNS FROM keystroke_profiles LIKE 'protected_profile'")
+            if not cur.fetchone():
+                cur.execute("ALTER TABLE keystroke_profiles ADD COLUMN protected_profile TEXT NULL AFTER avg_total_ms")
+
+            needed_log_cols = {
+                "pause_count": "INT NOT NULL DEFAULT 0 AFTER avg_flight_ms",
+                "backspace_count": "INT NOT NULL DEFAULT 0 AFTER pause_count",
+                "long_press_count": "INT NOT NULL DEFAULT 0 AFTER backspace_count",
+                "match_status": "VARCHAR(20) NOT NULL DEFAULT 'enrolled' AFTER distance_score",
+            }
+            for col, ddl in needed_log_cols.items():
+                cur.execute("SHOW COLUMNS FROM keystroke_logs LIKE %s", (col,))
+                if not cur.fetchone():
+                    cur.execute(f"ALTER TABLE keystroke_logs ADD COLUMN {col} {ddl}")
+        conn.commit()
+        _SCHEMA_VERIFIED = True
+    except Exception:
+        if conn:
+            conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
+
+def _log_keystroke(user_id, email_attempt, event_type, sample, distance, suspicious, pow_hash, pow_nonce, match_status="enrolled"):
+    masked_email = ks.mask_email(email_attempt)
     query_db(
         """INSERT INTO keystroke_logs
            (user_id, email_attempt, event_type, page, key_count,
-            avg_dwell_ms, avg_flight_ms, distance_score, is_suspicious, pow_hash, pow_nonce)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-        (user_id, email_attempt, event_type, event_type, sample["key_count"],
-         sample["avg_dwell_ms"], sample["avg_flight_ms"], distance, int(suspicious),
-         pow_hash, pow_nonce),
+            avg_dwell_ms, avg_flight_ms, pause_count, backspace_count, long_press_count,
+            distance_score, match_status, is_suspicious, pow_hash, pow_nonce)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (
+            user_id,
+            masked_email,
+            event_type,
+            event_type,
+            sample["key_count"],
+            sample["avg_dwell_ms"],
+            sample["avg_flight_ms"],
+            sample.get("pause_count", 0),
+            sample.get("backspace_count", 0),
+            sample.get("long_press_count", 0),
+            distance,
+            match_status,
+            int(suspicious),
+            pow_hash,
+            pow_nonce,
+        ),
         commit=True,
     )
 
 
-def _active_block(user_id):
-    return query_db(
+def _parse_block_datetime(raw_dt):
+    if isinstance(raw_dt, datetime):
+        return raw_dt.replace(tzinfo=None) if raw_dt.tzinfo else raw_dt
+    if isinstance(raw_dt, str) and raw_dt.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_dt.strip())
+            return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+        except ValueError:
+            return None
+    return None
+
+
+def _format_blocked_until(dt):
+    parsed = _parse_block_datetime(dt)
+    if parsed is None:
+        return None
+    return parsed.astimezone().isoformat()
+
+
+def _resolve_active_block(user):
+    """Return active 6-hour block, or automatically expire stale blocks and reset counter."""
+    now = datetime.now()
+    block = query_db(
         """SELECT * FROM login_blocks
-           WHERE user_id=%s AND unblocked_early=FALSE AND blocked_until > NOW()
-           ORDER BY blocked_until DESC LIMIT 1""",
-        (user_id,), one=True,
+           WHERE user_id=%s AND unblocked_early=FALSE
+           ORDER BY blocked_until DESC, id DESC LIMIT 1""",
+        (user["id"],), one=True,
     )
+    if not block or block.get("unblocked_early"):
+        return None
+
+    blocked_until = _parse_block_datetime(block.get("blocked_until"))
+    if blocked_until is not None and blocked_until > now:
+        return block
+
+    # Block window has expired: clear expired block and reset failed-attempt counter.
+    query_db(
+        "UPDATE login_blocks SET unblocked_early=TRUE WHERE user_id=%s AND unblocked_early=FALSE",
+        (user["id"],), commit=True,
+    )
+    if int(user.get("failed_login_attempts") or 0) > 0:
+        query_db(
+            "UPDATE users SET failed_login_attempts=0 WHERE id=%s",
+            (user["id"],), commit=True,
+        )
+        user["failed_login_attempts"] = 0
+    return None
+
+
+def _parse_pow_nonce(raw_nonce):
+    if raw_nonce is None:
+        return 0
+    try:
+        nonce = int(raw_nonce)
+        return nonce if nonce >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _save_protected_profile(user_id, profile):
+    protected_blob = ks.protect_profile(profile)
+    sample_count = max(int(profile.get("sample_count") or 1), 1)
+    existing = query_db("SELECT id FROM keystroke_profiles WHERE user_id=%s", (user_id,), one=True)
+    if existing:
+        query_db(
+            """UPDATE keystroke_profiles
+               SET avg_dwell_ms=0, avg_flight_ms=0, avg_total_ms=0,
+                   protected_profile=%s, sample_count=%s
+               WHERE user_id=%s""",
+            (protected_blob, sample_count, user_id),
+            commit=True,
+        )
+    else:
+        query_db(
+            """INSERT INTO keystroke_profiles
+               (user_id, avg_dwell_ms, avg_flight_ms, avg_total_ms, protected_profile, sample_count)
+               VALUES (%s,0,0,0,%s,%s)""",
+            (user_id, protected_blob, sample_count),
+            commit=True,
+        )
+
+
+def _blocked_login_response(blocked_until):
+    session.clear()
+    parsed = _parse_block_datetime(blocked_until)
+    remaining_seconds = int(max(0, (parsed - datetime.now()).total_seconds())) if parsed else 0
+    return jsonify({
+        "error": "Your account is blocked. Please try again later.",
+        "is_blocked": True,
+        "blocked_until": _format_blocked_until(blocked_until),
+        "remaining_seconds": remaining_seconds,
+    }), 403
+
+
+def _create_login_block(user, reason, user_title, user_msg, admin_title, admin_msg):
+    blocked_until = datetime.now() + timedelta(hours=Config.LOGIN_BLOCK_HOURS)
+    query_db(
+        "INSERT INTO login_blocks (user_id, reason, blocked_until) VALUES (%s,%s,%s)",
+        (user["id"], reason, blocked_until),
+        commit=True,
+    )
+    query_db(
+        """INSERT INTO notifications (user_id, title, message, type)
+           VALUES (%s,%s,%s,'danger')""",
+        (user["id"], user_title, user_msg),
+        commit=True,
+    )
+    admins = query_db("SELECT id FROM users WHERE is_admin=TRUE") or []
+    for adm in admins:
+        if adm["id"] == user["id"]:
+            continue
+        query_db(
+            """INSERT INTO notifications (user_id, title, message, type)
+               VALUES (%s,%s,%s,'warning')""",
+            (adm["id"], admin_title, admin_msg),
+            commit=True,
+        )
+    return blocked_until
+
+
+def _complete_login_response(user, biometric_status, fallback_reason=None, extra=None):
+    if int(user.get("failed_login_attempts") or 0) > 0:
+        query_db("UPDATE users SET failed_login_attempts=0 WHERE id=%s", (user["id"],), commit=True)
+
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["is_admin"] = bool(user["is_admin"])
+
+    body = {
+        "authenticated": True,
+        "message": f"Welcome back, {user['username']}!",
+        "biometric_status": biometric_status,
+        "user": {
+            "id": user["id"], "username": user["username"], "email": user["email"],
+            "is_admin": bool(user["is_admin"]), "profile_complete": bool(user["profile_complete"]),
+        },
+    }
+    if fallback_reason:
+        body["fallback_reason"] = fallback_reason
+    if extra:
+        body.update(extra)
+    return jsonify(body), 200
+
+
+@auth_bp.route("/config", methods=["GET"])
+def auth_config():
+    return jsonify({
+        "pow_difficulty": Config.POW_DIFFICULTY,
+        "uncertainty_threshold": Config.KEYSTROKE_UNCERTAINTY_THRESHOLD,
+        "suspicion_threshold": Config.KEYSTROKE_SUSPICION_THRESHOLD,
+        "max_failed_login_attempts": Config.MAX_FAILED_LOGIN_ATTEMPTS,
+        "login_block_hours": Config.LOGIN_BLOCK_HOURS,
+    })
 
 
 @auth_bp.route("/register", methods=["POST"])
 def register():
+    _ensure_keystroke_schema()
     data = request.get_json(force=True) or {}
     username = (data.get("username") or "").strip()
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
-    events = (data.get("keystroke") or {}).get("events", [])
-    pow_nonce = data.get("pow_nonce")
+    sample = ks.features_from_payload(data.get("keystroke"))
+    pow_nonce = _parse_pow_nonce(data.get("pow_nonce"))
 
+    if pow_nonce is None:
+        return jsonify({"error": "Invalid proof-of-work nonce."}), 400
     if not username or not email or not password:
         return jsonify({"error": "Username, email and password are required."}), 400
     if len(password) < 6:
@@ -52,9 +256,8 @@ def register():
     if existing:
         return jsonify({"error": "Username or email already taken."}), 409
 
-    sample = ks.extract_features(events)
     payload_str = ks.payload_for_pow(sample, email)
-    pow_valid, pow_hash = ks.verify_pow(payload_str, pow_nonce or 0)
+    pow_valid, pow_hash = ks.verify_pow(payload_str, pow_nonce)
     if not pow_valid:
         return jsonify({"error": "Proof-of-work verification failed. Please try again."}), 400
 
@@ -64,111 +267,170 @@ def register():
         (username, email, password_hash), commit=True,
     )
 
-    # Store baseline keystroke profile (only if we captured a real sample)
-    if sample["key_count"] >= 3:
-        query_db(
-            """INSERT INTO keystroke_profiles (user_id, avg_dwell_ms, avg_flight_ms, avg_total_ms, sample_count)
-               VALUES (%s,%s,%s,%s,1)""",
-            (user_id, sample["avg_dwell_ms"], sample["avg_flight_ms"], sample["avg_total_ms"]),
-            commit=True,
-        )
+    # Store protected baseline profile only from clean typing samples (no long-press outliers)
+    enrolled = (
+        sample["key_count"] >= 3
+        and sample["long_press_count"] == 0
+        and sample["backspace_count"] <= 1
+    )
+    if enrolled:
+        profile = ks.build_profile_from_sample(sample)
+        _save_protected_profile(user_id, profile)
+        match_status = "enrolled"
+    else:
+        match_status = "fallback"
 
-    _log_keystroke(user_id, email, "register", sample, None, False, pow_hash, pow_nonce or 0)
+    _log_keystroke(user_id, email, "register", sample, None, False, pow_hash, pow_nonce, match_status=match_status)
 
-    return jsonify({"message": "Account created successfully. Please log in."}), 201
+    return jsonify({
+        "message": "Account created successfully. Please log in.",
+        "biometric_enrolled": enrolled,
+    }), 201
 
 
 @auth_bp.route("/login", methods=["POST"])
 def login():
+    _ensure_keystroke_schema()
     data = request.get_json(force=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
-    events = (data.get("keystroke") or {}).get("events", [])
-    pow_nonce = data.get("pow_nonce")
+    sample = ks.features_from_payload(data.get("keystroke"))
+    pow_nonce = _parse_pow_nonce(data.get("pow_nonce"))
+    use_fallback = bool(data.get("use_fallback"))
+    fallback_token = data.get("fallback_token")
 
-    user = query_db("SELECT * FROM users WHERE email=%s", (email,), one=True)
+    if pow_nonce is None:
+        return jsonify({"error": "Invalid proof-of-work nonce."}), 400
 
-    sample = ks.extract_features(events)
     payload_str = ks.payload_for_pow(sample, email)
-    pow_valid, pow_hash = ks.verify_pow(payload_str, pow_nonce or 0)
+    pow_valid, pow_hash = ks.verify_pow(payload_str, pow_nonce)
     if not pow_valid:
         return jsonify({"error": "Proof-of-work verification failed. Please try again."}), 400
 
+    user = query_db("SELECT * FROM users WHERE email=%s", (email,), one=True)
+
+    # Reject any login attempt for an active block before password/biometric checks without extending it.
+    if user:
+        block = _resolve_active_block(user)
+        if block:
+            return _blocked_login_response(block["blocked_until"])
+
+    # Password authentication always runs before biometrics; biometrics supplement, never replace, passwords.
     if not user or not check_password_hash(user["password_hash"], password):
-        _log_keystroke(user["id"] if user else None, email, "login", sample, None, False, pow_hash, pow_nonce or 0)
-        return jsonify({"error": "Invalid email or password."}), 401
+        session.clear()
+        _log_keystroke(
+            user["id"] if user else None, email, "login", sample,
+            None, False, pow_hash, pow_nonce, match_status="auth_failed",
+        )
+        if not user:
+            return jsonify({"error": "Invalid email or password."}), 401
 
-    # Already blocked from an earlier suspicious attempt?
-    block = _active_block(user["id"])
-    if block:
+        attempts = int(user.get("failed_login_attempts") or 0) + 1
+        max_attempts = max(int(Config.MAX_FAILED_LOGIN_ATTEMPTS), 1)
+        query_db(
+            "UPDATE users SET failed_login_attempts=%s WHERE id=%s",
+            (attempts, user["id"]),
+            commit=True,
+        )
+        if attempts >= max_attempts:
+            masked = ks.mask_email(email)
+            blocked_until = _create_login_block(
+                user,
+                reason=f"Exceeded {max_attempts} consecutive incorrect password attempts",
+                user_title="URGENT: Account temporarily blocked",
+                user_msg=(
+                    f"Your account was temporarily blocked for {Config.LOGIN_BLOCK_HOURS} hours after "
+                    f"{max_attempts} incorrect password attempts. If this was not you, update your password."
+                ),
+                admin_title="Security Alert: Account blocked (failed passwords)",
+                admin_msg=(
+                    f"Account {user['username']} ({masked}) was automatically blocked for "
+                    f"{Config.LOGIN_BLOCK_HOURS} hours after {max_attempts} incorrect password attempts."
+                ),
+            )
+            return _blocked_login_response(blocked_until)
+
+        remaining = max_attempts - attempts
+        word = "attempt" if remaining == 1 else "attempts"
         return jsonify({
-            "error": "This account is temporarily blocked due to suspicious login activity.",
-            "blocked_until": block["blocked_until"].isoformat(),
-        }), 403
+            "error": f"Invalid email or password. {remaining} {word} remaining.",
+            "remaining_attempts": remaining,
+        }), 401
 
-    profile = query_db("SELECT * FROM keystroke_profiles WHERE user_id=%s", (user["id"],), one=True)
+    # Explicit fallback path after an uncertain biometric challenge
+    if use_fallback and fallback_token is not None:
+        if not ks.verify_fallback_token(fallback_token, user["id"], email):
+            return jsonify({"error": "Fallback verification expired or invalid. Please sign in again."}), 401
+        _log_keystroke(user["id"], email, "login", sample, None, False, pow_hash, pow_nonce, match_status="fallback")
+        return _complete_login_response(user, "fallback", fallback_reason="user_confirmed_fallback")
 
-    distance = None
-    suspicious = False
-    if profile and sample["key_count"] >= 3:
-        distance = ks.compare_to_profile(sample, profile)
-        suspicious = ks.is_suspicious(distance)
+    profile_row = query_db("SELECT * FROM keystroke_profiles WHERE user_id=%s", (user["id"],), one=True)
+    profile = ks.unprotect_profile(profile_row)
 
-    _log_keystroke(user["id"], email, "login", sample, distance, suspicious, pow_hash, pow_nonce or 0)
+    eval_res = ks.evaluate_keystroke(sample, profile)
+    status = eval_res["status"]
+    distance = eval_res["distance"]
+    suspicious = eval_res["is_suspicious"]
 
-    if suspicious:
-        blocked_until = datetime.now() + timedelta(hours=Config.LOGIN_BLOCK_HOURS)
-        query_db(
-            "INSERT INTO login_blocks (user_id, reason, blocked_until) VALUES (%s,%s,%s)",
-            (user["id"], f"Keystroke pattern distance {distance} exceeded threshold", blocked_until),
-            commit=True,
+    _log_keystroke(
+        user["id"], email, "login", sample, distance, suspicious,
+        pow_hash, pow_nonce, match_status=status,
+    )
+
+    if status == "suspicious":
+        masked = ks.mask_email(email)
+        blocked_until = _create_login_block(
+            user,
+            reason=f"Keystroke pattern distance {distance} exceeded threshold",
+            user_title="URGENT: Please change your password",
+            user_msg=(
+                "We detected suspicious keystroke activity during a login attempt on your account. "
+                "Someone may be trying to access your account. Your account has been temporarily blocked "
+                f"from logging in for {Config.LOGIN_BLOCK_HOURS} hours. Please change your password as soon "
+                "as possible."
+            ),
+            admin_title="Security Alert: Suspicious login blocked",
+            admin_msg=(
+                f"Account {user['username']} ({masked}) was automatically blocked for "
+                f"{Config.LOGIN_BLOCK_HOURS} hours due to suspicious keystroke behavior."
+            ),
         )
-        query_db(
-            """INSERT INTO notifications (user_id, title, message, type)
-               VALUES (%s,%s,%s,'danger')""",
-            (user["id"], "URGENT: Please change your password",
-             "We detected suspicious keystroke activity during a login attempt on your account. "
-             "Someone may be trying to access your account. Please update your password as soon as "
-             f"possible from your profile page. Your account has been temporarily blocked from logging "
-             f"in for {Config.LOGIN_BLOCK_HOURS} hours. If this was not you, consider it a serious warning."),
-            commit=True,
-        )
+        return _blocked_login_response(blocked_until)
+
+    if status == "uncertain":
+        token = ks.create_fallback_token(user["id"], email)
         return jsonify({
-            "error": f"Suspicious login activity detected. Account blocked for {Config.LOGIN_BLOCK_HOURS} hours.",
-            "blocked_until": blocked_until.isoformat(),
-        }), 403
+            "authenticated": False,
+            "biometric_status": "uncertain",
+            "message": "Your typing pattern differed slightly from your enrolled profile. Please retype your password to verify, or continue with password fallback.",
+            "reasons": eval_res["reasons"],
+            "long_press_detected": eval_res["long_press_detected"],
+            "typo_detected": eval_res["typo_detected"],
+            "can_retry": True,
+            "can_fallback": True,
+            "fallback_token": token,
+        }), 202
 
-    # Legit login -> refine the baseline profile with a rolling average
-    if profile and sample["key_count"] >= 3:
-        n = profile["sample_count"]
-        new_dwell = (profile["avg_dwell_ms"] * n + sample["avg_dwell_ms"]) / (n + 1)
-        new_flight = (profile["avg_flight_ms"] * n + sample["avg_flight_ms"]) / (n + 1)
-        new_total = (profile["avg_total_ms"] * n + sample["avg_total_ms"]) / (n + 1)
-        query_db(
-            """UPDATE keystroke_profiles
-               SET avg_dwell_ms=%s, avg_flight_ms=%s, avg_total_ms=%s, sample_count=sample_count+1
-               WHERE user_id=%s""",
-            (new_dwell, new_flight, new_total, user["id"]), commit=True,
-        )
-    elif not profile and sample["key_count"] >= 3:
-        query_db(
-            """INSERT INTO keystroke_profiles (user_id, avg_dwell_ms, avg_flight_ms, avg_total_ms, sample_count)
-               VALUES (%s,%s,%s,%s,1)""",
-            (user["id"], sample["avg_dwell_ms"], sample["avg_flight_ms"], sample["avg_total_ms"]),
-            commit=True,
+    if status == "fallback":
+        if profile is None and eval_res["should_update_profile"]:
+            _save_protected_profile(user["id"], ks.build_profile_from_sample(sample))
+        return _complete_login_response(
+            user,
+            "fallback",
+            fallback_reason=eval_res["fallback_reason"],
+            extra={"long_press_detected": eval_res["long_press_detected"]},
         )
 
-    session["user_id"] = user["id"]
-    session["username"] = user["username"]
-    session["is_admin"] = bool(user["is_admin"])
+    # status == "match" -> refine baseline only on clean typing (no typos, no long press)
+    if eval_res["should_update_profile"]:
+        updated_profile = ks.update_profile_rolling(profile, sample)
+        _save_protected_profile(user["id"], updated_profile)
 
-    return jsonify({
-        "message": f"Welcome back, {user['username']}!",
-        "user": {
-            "id": user["id"], "username": user["username"], "email": user["email"],
-            "is_admin": bool(user["is_admin"]), "profile_complete": bool(user["profile_complete"]),
-        },
-    })
+    return _complete_login_response(
+        user,
+        "match",
+        extra={"typo_detected": eval_res["typo_detected"]},
+    )
 
 
 @auth_bp.route("/logout", methods=["POST"])
@@ -196,6 +458,7 @@ def me():
 
 @auth_bp.route("/profile", methods=["PUT"])
 def update_profile():
+    fr.ensure_fraud_schema()
     if "user_id" not in session:
         return jsonify({"error": "Authentication required."}), 401
     data = request.get_json(force=True) or {}
@@ -209,23 +472,35 @@ def update_profile():
            country=%s, bio=%s, profile_complete=%s WHERE id=%s""",
         (*values, profile_complete, session["user_id"]), commit=True,
     )
+    fr.record_account_change_signal(session["user_id"], "PROFILE_UPDATED")
     return jsonify({"message": "Profile updated.", "profile_complete": profile_complete})
 
 
 @auth_bp.route("/password", methods=["PUT"])
 def change_password():
+    _ensure_keystroke_schema()
+    fr.ensure_fraud_schema()
     if "user_id" not in session:
         return jsonify({"error": "Authentication required."}), 401
     data = request.get_json(force=True) or {}
     current = data.get("current_password") or ""
     new = data.get("new_password") or ""
+    sample = ks.features_from_payload(data.get("keystroke"))
 
     user = query_db("SELECT * FROM users WHERE id=%s", (session["user_id"],), one=True)
-    if not check_password_hash(user["password_hash"], current):
+    if not user or not check_password_hash(user["password_hash"], current):
         return jsonify({"error": "Current password is incorrect."}), 400
     if len(new) < 6:
         return jsonify({"error": "New password must be at least 6 characters."}), 400
 
     query_db("UPDATE users SET password_hash=%s WHERE id=%s",
-              (generate_password_hash(new), session["user_id"]), commit=True)
+             (generate_password_hash(new), session["user_id"]), commit=True)
+
+    # Refresh or reset keystroke baseline because a new password has a different length and rhythm
+    if sample["key_count"] >= 3 and sample["long_press_count"] == 0 and sample["backspace_count"] <= 1:
+        _save_protected_profile(session["user_id"], ks.build_profile_from_sample(sample))
+    else:
+        query_db("DELETE FROM keystroke_profiles WHERE user_id=%s", (session["user_id"],), commit=True)
+
+    fr.record_account_change_signal(session["user_id"], "PASSWORD_UPDATED")
     return jsonify({"message": "Password updated successfully."})

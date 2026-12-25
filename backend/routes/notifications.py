@@ -25,3 +25,13 @@ def mark_read(notif_id):
         (notif_id, session["user_id"]), commit=True,
     )
     return jsonify({"message": "Marked as read."})
+
+
+@notifications_bp.route("/read-all", methods=["POST"])
+@login_required
+def mark_all_read():
+    query_db(
+        "UPDATE notifications SET is_read=TRUE WHERE user_id=%s AND is_read=FALSE",
+        (session["user_id"],), commit=True,
+    )
+    return jsonify({"message": "All notifications marked as read."})

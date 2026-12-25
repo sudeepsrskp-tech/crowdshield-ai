@@ -7,19 +7,22 @@ from ml_model import AnomalyDetector
 np.random.seed(42)
 
 
-def generate_training_data(n_normal=900, n_anomalies=100):
-    # Normal donations: modest amounts, low frequency, daytime hours
-    normal_amount = np.random.gamma(shape=3, scale=30, size=n_normal)          # ~ $10-$300
-    normal_frequency = np.random.poisson(lam=1.0, size=n_normal)               # 0-3 per hour
-    normal_hour = np.random.choice(range(7, 23), size=n_normal)                # 7am-11pm
+def generate_training_data(n_normal=920, n_anomalies=80):
+    # Normal donations: realistic crowdfunding range ($10-$1000), low frequency, daytime/evening
+    normal_amount = np.random.uniform(10.0, 1000.0, size=n_normal)
+    normal_frequency = np.random.poisson(lam=0.7, size=n_normal)               # 0-3 per hour
+    normal_hour = np.random.choice(range(6, 23), size=n_normal)                # 6am-11pm
 
-    # Anomalies: huge amounts, high frequency, or odd hours (2-4am)
-    anomaly_amount = np.random.choice(
-        [np.random.uniform(5000, 50000), np.random.uniform(1, 5)],
-        size=n_anomalies,
-    )
-    anomaly_frequency = np.random.poisson(lam=8, size=n_anomalies)
-    anomaly_hour = np.random.choice(range(0, 24), size=n_anomalies)
+    # Anomalies: huge amounts ($5k-$50k), micro-spam ($1-$5 with high freq), or odd hours (1-5am)
+    n_high = n_anomalies // 2
+    n_low = n_anomalies - n_high
+    high_amounts = np.random.uniform(5000, 50000, size=n_high)
+    low_amounts = np.random.uniform(1, 5, size=n_low)
+    anomaly_amount = np.concatenate([high_amounts, low_amounts])
+    np.random.shuffle(anomaly_amount)
+
+    anomaly_frequency = np.random.poisson(lam=8, size=n_anomalies) + 4
+    anomaly_hour = np.random.choice([0, 1, 2, 3, 4, 5, 23], size=n_anomalies)
 
     amount = np.concatenate([normal_amount, anomaly_amount])
     frequency = np.concatenate([normal_frequency, anomaly_frequency])

@@ -26,7 +26,7 @@ class AnomalyDetector:
             self.load_model()
 
     def prepare_features(self, amount, frequency, hour_of_day):
-        return np.array([[amount, frequency, hour_of_day]])
+        return np.array([[float(amount), int(frequency), int(hour_of_day) % 24]], dtype=float)
 
     def train(self, X):
         self.scaler = StandardScaler()
@@ -41,6 +41,10 @@ class AnomalyDetector:
 
     def predict(self, amount, frequency, hour_of_day):
         """Returns (is_suspicious: bool, anomaly_score: float)."""
+        amount = float(amount)
+        frequency = max(0, int(frequency))
+        hour_of_day = int(hour_of_day) % 24
+
         if self.model is None or self.scaler is None:
             return self._rule_based_check(amount, frequency, hour_of_day)
 
@@ -50,7 +54,29 @@ class AnomalyDetector:
         prediction = self.model.predict(features_scaled)[0]     # -1 anomaly, 1 normal
         score = self.model.score_samples(features_scaled)[0]     # lower = more anomalous
 
-        return (prediction == -1), float(score)
+        return bool(prediction == -1), float(score)
+
+    @staticmethod
+    def get_risk_level(is_suspicious, anomaly_score):
+        """Classify a transaction as Low, Medium, or High risk."""
+        if not is_suspicious:
+            return "Low"
+        try:
+            score = float(anomaly_score)
+        except (TypeError, ValueError):
+            return "Medium"
+        if score <= -0.64:
+            return "High"
+        return "Medium"
+
+    def get_status(self):
+        """Return metadata about the loaded anomaly detection model."""
+        return {
+            "model_loaded": self.model is not None and self.scaler is not None,
+            "mode": "IsolationForest" if (self.model is not None and self.scaler is not None) else "rule_based_fallback",
+            "n_estimators": getattr(self.model, "n_estimators", None) if self.model is not None else None,
+            "contamination": getattr(self.model, "contamination", None) if self.model is not None else None,
+        }
 
     def _rule_based_check(self, amount, frequency, hour_of_day):
         """Fallback used only if no trained model file exists yet."""

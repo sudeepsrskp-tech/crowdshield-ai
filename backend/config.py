@@ -5,7 +5,8 @@
 import os
 from dotenv import load_dotenv
 
-load_dotenv()
+_ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(_ENV_PATH, override=True)
 
 
 def _bool(name, default="False"):
@@ -35,9 +36,34 @@ class Config:
     ML_MODEL_PATH = os.path.join(os.path.dirname(__file__), "ml_model.pkl")
 
     # Keystroke biometrics
+    KEYSTROKE_UNCERTAINTY_THRESHOLD = float(os.getenv("KEYSTROKE_UNCERTAINTY_THRESHOLD", "1.5"))
     KEYSTROKE_SUSPICION_THRESHOLD = float(os.getenv("KEYSTROKE_SUSPICION_THRESHOLD", "2.5"))
+    KEYSTROKE_ENCRYPTION_KEY = os.getenv("KEYSTROKE_ENCRYPTION_KEY", "")
+    KEYSTROKE_FALLBACK_TOKEN_TTL = int(os.getenv("KEYSTROKE_FALLBACK_TOKEN_TTL", "300"))
     LOGIN_BLOCK_HOURS = int(os.getenv("LOGIN_BLOCK_HOURS", "6"))
+    MAX_FAILED_LOGIN_ATTEMPTS = int(os.getenv("MAX_FAILED_LOGIN_ATTEMPTS", "3"))
     POW_DIFFICULTY = int(os.getenv("POW_DIFFICULTY", "4"))
+
+    # Currency & payment-provider defaults
+    DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "INR").strip().upper() or "INR"
+    PAYMENT_CURRENCY = os.getenv("PAYMENT_CURRENCY", "INR").strip().upper() or "INR"
+    USD_TO_INR_RATE = float(os.getenv("USD_TO_INR_RATE", "85.0"))
+
+    # Payment gateway (Razorpay INR or local zero-money sandbox) & webhook verification
+    PAYMENT_GATEWAY_MODE = os.getenv("PAYMENT_GATEWAY_MODE", "razorpay").strip().lower() or "razorpay"
+    ALLOW_SANDBOX_IN_PRODUCTION = _bool("ALLOW_SANDBOX_IN_PRODUCTION", "False")
+    SANDBOX_PAYMENT_SECRET = os.getenv("SANDBOX_PAYMENT_SECRET", "").strip()
+    PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "razorpay").strip().lower() or "razorpay"
+    RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    RAZORPAY_VERIFY_PROVIDER_API = _bool("RAZORPAY_VERIFY_PROVIDER_API", "True")
+    PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "")
+    PAYMENT_WEBHOOK_TOLERANCE_SECONDS = int(os.getenv("PAYMENT_WEBHOOK_TOLERANCE_SECONDS", "300"))
+    FRAUD_HIGH_AMOUNT_THRESHOLD = float(os.getenv("FRAUD_HIGH_AMOUNT_THRESHOLD", "250000"))
+    FRAUD_FREQUENCY_THRESHOLD = int(os.getenv("FRAUD_FREQUENCY_THRESHOLD", "4"))
+    FRAUD_PAYMENT_FAILURES_THRESHOLD = int(os.getenv("FRAUD_PAYMENT_FAILURES_THRESHOLD", "3"))
+    FRAUD_RAPID_CHANGES_THRESHOLD = int(os.getenv("FRAUD_RAPID_CHANGES_THRESHOLD", "3"))
 
     CONTRACT_ABI = [
         {"inputs": [], "stateMutability": "nonpayable", "type": "constructor"},

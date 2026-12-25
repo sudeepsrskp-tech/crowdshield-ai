@@ -18,7 +18,7 @@ contract DonationStorage {
         uint256 transactionId;   // MySQL donation ID (links blockchain ↔ database)
         address donor;           // Donor's Ethereum wallet address
         string  campaign;        // Campaign title (string for readability)
-        uint256 amount;          // Donation amount in cents (e.g. $10.50 = 1050)
+        uint256 amount;          // Donation amount in smallest currency unit (paise for INR; e.g. Rs 10.50 = 1050)
         int256  fraudScore;      // ML anomaly score × 10000 (avoids decimals)
         bool    isSuspicious;    // True if ML flagged this donation
         uint256 timestamp;       // Block timestamp when stored
@@ -74,7 +74,7 @@ contract DonationStorage {
      * @param _transactionId  MySQL donation row ID
      * @param _donor          Donor wallet address (use zero address if no wallet)
      * @param _campaign       Campaign title string
-     * @param _amount         Amount in cents (multiply dollars × 100)
+     * @param _amount         Amount in smallest currency unit (paise for INR; multiply rupees × 100)
      * @param _fraudScore     ML score × 10000 (e.g. -0.3456 → -3456)
      * @param _isSuspicious   True if ML model flagged this donation
      */
