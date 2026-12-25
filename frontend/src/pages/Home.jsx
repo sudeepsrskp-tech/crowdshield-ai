@@ -4,7 +4,7 @@ import api from '../api'
 import CampaignCard from '../components/CampaignCard'
 
 const HOW_IT_WORKS = [
-  { title: 'Register & verify profile', desc: 'Create an account and complete your profile before you can launch a campaign or donate.' },
+  { title: 'Register & profile', desc: 'Create an account, record your typing security baseline, and complete your profile.' },
   { title: 'Submit a campaign', desc: 'Describe your project and set a funding goal.' },
   { title: 'Admin review', desc: 'An administrator checks every campaign before it goes live.' },
   { title: 'Donate securely', desc: 'Contributions are analyzed in real time and recorded on-chain.' },
@@ -19,7 +19,7 @@ export default function Home() {
   const [chainStatus, setChainStatus] = useState(null)
 
   useEffect(() => {
-    api.get('/api/campaigns').then((r) => setCampaigns(r.data.slice(0, 3)))
+    api.get('/api/campaigns').then((r) => setCampaigns(r.data.slice(0, 3))).catch(() => {})
     api.get('/api/blockchain-status').then((r) => setChainStatus(r.data)).catch(() => {})
   }, [])
 
@@ -65,7 +65,7 @@ export default function Home() {
                   <div className="ledger-sub">0x9f21…c4a8</div>
                 </div>
               </div>
-              <div className="ledger-amount">$250.00</div>
+              <div className="ledger-amount">₹5,000.00</div>
             </div>
             <div className="ledger-block">
               <div className="ledger-block-left">
@@ -108,7 +108,7 @@ export default function Home() {
             <p>Eight checkpoints between an idea and a confirmed donation.</p>
           </div>
         </div>
-        <div className="grid-3" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
+        <div className="grid-4">
           {HOW_IT_WORKS.map((s, i) => (
             <div className="card card-pad" key={i}>
               <div className="mono text-faint text-sm mb-16">{String(i + 1).padStart(2, '0')}</div>

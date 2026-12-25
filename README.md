@@ -98,7 +98,25 @@ Open `http://localhost:5173` in your browser. That's the whole app.
 ### Blockchain (optional)
 
 The app works completely fine with `BLOCKCHAIN_ENABLED=False` (the default) —
-donations just won't get an on-chain transaction hash. To turn it on:
+donations just won't get an on-chain transaction hash.
+
+### Payment Gateway (Demo Sandbox or Razorpay — INR)
+
+The checkout supports INR donations (`UPI`, `Credit / Debit Card`, `Netbanking`, `Wallets`) with **two modes** controlled via `backend/.env`:
+
+- **Free Local Demo Sandbox (`PAYMENT_GATEWAY_MODE=sandbox` — default in local `.env`)**: Runs completely locally with **zero real money**, no external Razorpay signup, and an interactive Demo Checkout Simulator (supporting Success, Pending, Failure, Cancellation, and Admin Refunds) while keeping full server-side order creation and `HMAC-SHA256` verification.
+- **Razorpay Test / Live (`PAYMENT_GATEWAY_MODE=razorpay`)**: Uses your Razorpay `Key ID` / `Key Secret` and webhook secret:
+
+```ini
+PAYMENT_GATEWAY_MODE=razorpay
+RAZORPAY_KEY_ID=rzp_test_YOUR_KEY_ID
+RAZORPAY_KEY_SECRET=YOUR_RAZORPAY_KEY_SECRET
+RAZORPAY_WEBHOOK_SECRET=YOUR_RAZORPAY_WEBHOOK_SECRET
+```
+
+Then configure your Razorpay webhook URL (`<your-api>/api/payments/webhook`) with `RAZORPAY_WEBHOOK_SECRET` for `payment.captured`, `order.paid`, `payment.failed`, `refund.created`, `refund.processed`, and dispute events. See `SETUP_GUIDE.md` for full details.
+
+To turn blockchain on:
 
 1. Get a free Sepolia RPC URL from [Alchemy](https://alchemy.com).
 2. Get Sepolia testnet ETH from a faucet (e.g. `sepoliafaucet.com`) into a
@@ -161,8 +179,17 @@ frontend/
 | GET | `/api/campaigns/:id` | — | Campaign detail + donations |
 | POST | `/api/campaigns` | login | Submit campaign (status=pending) |
 | GET | `/api/campaigns/mine` | login | Your campaigns, any status |
-| POST | `/api/campaigns/:id/donate` | login | Donate (ML + blockchain) |
-| GET | `/api/donations/mine` | login | Your donation history |
+| GET | `/api/payments/config` | — | Payment gateway status, currency (`INR`), supported methods |
+| POST | `/api/payments/create-order` | login | Create pending INR Razorpay order server-side |
+| POST | `/api/payments/verify` | login | Verify Razorpay HMAC signature + payment before crediting donation |
+| POST | `/api/payments/cancel` | login | Cancel pending checkout without charging |
+| POST | `/api/payments/failure` | login | Record checkout failure safely |
+| GET | `/api/payments/mine` | login | Your gateway payment history & statuses |
+| POST | `/api/payments/webhook` | HMAC sig | Verified Razorpay & custom payment webhooks |
+| POST | `/api/campaigns/:id/donate` | login | Signature-verified donation completion (requires Razorpay signature) |
+| GET | `/api/donations/mine` | login | Your completed/refunded donation history |
+| GET | `/api/admin/payments` | admin | All payment orders & statuses |
+| POST | `/api/admin/payments/:id/refund` | admin | Trigger & record verified refund |
 | GET | `/api/notifications` | login | Your notifications |
 | POST | `/api/notifications/:id/read` | login | Mark read |
 | GET | `/api/admin/stats` | admin | Dashboard numbers |

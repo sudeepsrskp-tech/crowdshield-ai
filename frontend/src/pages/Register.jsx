@@ -1,20 +1,39 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
 import api from '../api'
-import { useKeystroke, extractFeatures, solvePow } from '../hooks/useKeystroke'
+import { useAuth } from '../context/AuthContext'
+import { useKeystroke, solvePow } from '../hooks/useKeystroke'
 import Alert from '../components/Alert'
 
 export default function Register() {
+  const { user } = useAuth()
   const navigate = useNavigate()
   const keystroke = useKeystroke()
 
   const [form, setForm] = useState({ username: '', email: '', password: '', confirm: '' })
+  const [powDifficulty, setPowDifficulty] = useState(4)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState('idle')
 
-  const update = (k) => (e) => setForm({ ...form, [k]: e.target.value })
+  useEffect(() => {
+    api.get('/api/auth/config')
+      .then(({ data }) => {
+        if (typeof data.pow_difficulty === 'number') setPowDifficulty(data.pow_difficulty)
+      })
+      .catch(() => {})
+  }, [])
+
+  if (user && !busy) {
+    return <Navigate to="/dashboard" replace />
+  }
+
+  const update = (k) => (e) => {
+    const val = e.target.value
+    setForm({ ...form, [k]: val })
+    if (k === 'password' && val === '') keystroke.reset()
+  }
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -32,16 +51,18 @@ export default function Register() {
 
     setBusy(true)
     try {
-      const events = keystroke.getEvents()
-      const sample = extractFeatures(events)
+      const normalizedEmail = form.email.trim().toLowerCase()
+      const sample = keystroke.getFeatures()
 
       setStage('verifying')
-      const nonce = await solvePow(sample, form.email.trim().toLowerCase(), 4)
+      const nonce = await solvePow(sample, normalizedEmail, powDifficulty)
 
       setStage('creating')
       await api.post('/api/auth/register', {
-        username: form.username, email: form.email, password: form.password,
-        keystroke: { events },
+        username: form.username.trim(),
+        email: normalizedEmail,
+        password: form.password,
+        keystroke: { features: sample },
         pow_nonce: nonce,
       })
       setSuccess('Account created! Your typing pattern was saved as your security baseline. Redirecting to login…')

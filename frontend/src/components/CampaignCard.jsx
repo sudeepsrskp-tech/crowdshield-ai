@@ -1,13 +1,17 @@
 import { Link } from 'react-router-dom'
+import { formatCampaignAmount } from '../utils/currency'
 
 export default function CampaignCard({ campaign }) {
   const c = campaign
+  const donationCount = Number(c.donation_count || 0)
   return (
     <Link to={`/campaigns/${c.id}`} className="card campaign-card">
       <div className="campaign-card-top">
         <div className="flex-between mb-16" style={{ marginBottom: 10 }}>
-          <span className="badge badge-verified">Campaign</span>
-          {c.is_funded && <span className="badge badge-neutral">Funded</span>}
+          {c.is_funded
+            ? <span className="badge badge-neutral">Funded</span>
+            : <span className="badge badge-verified">Active</span>}
+          <span className="text-sm text-dim">{donationCount} donation{donationCount === 1 ? '' : 's'}</span>
         </div>
         <div className="campaign-title">{c.title}</div>
       </div>
@@ -18,8 +22,8 @@ export default function CampaignCard({ campaign }) {
             <div className="progress-fill" style={{ width: `${c.progress}%` }} />
           </div>
           <div className="campaign-meta">
-            <span className="mono">${Number(c.current_amount).toLocaleString()} raised</span>
-            <span>{c.progress}% of ${Number(c.goal_amount).toLocaleString()}</span>
+            <span className="mono">{formatCampaignAmount(c, 'current')} raised</span>
+            <span>{c.progress}% of {formatCampaignAmount(c, 'goal')}</span>
           </div>
         </div>
         <div className="flex-between">
