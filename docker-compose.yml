@@ -1,0 +1,178 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crowdshield}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-crowdshield_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crowdshield} -d ${POSTGRES_DB:-crowdshield_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - crowdshield_net
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - crowdshield_net
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crowdshield}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crowdshield_db}
+      SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_FLASK_SECRET_AT_LEAST_32_CHARS}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_CHARS}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - crowdshield_net
+
+  fastapi:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crowdshield}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crowdshield_db}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      PRIVATE_UPLOAD_DIR: /var/lib/crowdshield/private_uploads
+      FRONTEND_ORIGIN: http://localhost:5173
+      SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_FLASK_SECRET_AT_LEAST_32_CHARS}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_CHARS}
+      PAYMENT_GATEWAY_MODE: ${PAYMENT_GATEWAY_MODE:-sandbox}
+      SANDBOX_PAYMENT_SECRET: ${SANDBOX_PAYMENT_SECRET:-CHANGE_ME_SANDBOX_SECRET_AT_LEAST_16_CHARS}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-CHANGE_ME_WEBHOOK_SECRET_AT_LEAST_16_CHARS}
+      KEYSTROKE_ENCRYPTION_KEY: ${KEYSTROKE_ENCRYPTION_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      BLOCKCHAIN_ENABLED: ${BLOCKCHAIN_ENABLED:-False}
+      ETHEREUM_RPC_URL: ${ETHEREUM_RPC_URL:-}
+      CONTRACT_ADDRESS: ${CONTRACT_ADDRESS:-}
+    volumes:
+      - private_uploads_data:/var/lib/crowdshield/private_uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v2/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - crowdshield_net
+
+  celery_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["celery", "-A", "fastapi_app.workers.celery_app:celery_app", "worker", "--loglevel=info"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crowdshield}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crowdshield_db}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      PRIVATE_UPLOAD_DIR: /var/lib/crowdshield/private_uploads
+      SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_FLASK_SECRET_AT_LEAST_32_CHARS}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-CHANGE_ME_JWT_SECRET_AT_LEAST_32_CHARS}
+    volumes:
+      - private_uploads_data:/var/lib/crowdshield/private_uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - crowdshield_net
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-CHANGE_ME_STRONG_MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-crowdfunding_db}
+      MYSQL_USER: ${MYSQL_USER:-crowdshield_legacy}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_STRONG_MYSQL_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backend/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - crowdshield_net
+
+  flask:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["flask", "--app", "app:app", "run", "--host", "0.0.0.0", "--port", "5000"]
+    ports:
+      - "5000:5000"
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DATABASE:-crowdfunding_db}
+      MYSQL_USER: ${MYSQL_USER:-crowdshield_legacy}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_STRONG_MYSQL_PASSWORD}
+      FRONTEND_ORIGIN: http://localhost:5173
+      FLASK_DEBUG: "False"
+      SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_FLASK_SECRET_AT_LEAST_32_CHARS}
+      PAYMENT_GATEWAY_MODE: ${PAYMENT_GATEWAY_MODE:-sandbox}
+      SANDBOX_PAYMENT_SECRET: ${SANDBOX_PAYMENT_SECRET:-CHANGE_ME_SANDBOX_SECRET_AT_LEAST_16_CHARS}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-CHANGE_ME_WEBHOOK_SECRET_AT_LEAST_16_CHARS}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - crowdshield_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-http://localhost:5000}
+        VITE_V2_API_BASE: ${VITE_V2_API_BASE:-http://localhost:8000}
+    ports:
+      - "5173:80"
+    depends_on:
+      fastapi:
+        condition: service_healthy
+      flask:
+        condition: service_started
+    networks:
+      - crowdshield_net
+
+volumes:
+  postgres_data:
+  redis_data:
+  mysql_data:
+  private_uploads_data:
+
+networks:
+  crowdshield_net:
+    driver: bridge

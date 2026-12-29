@@ -30,7 +30,8 @@ export default function SandboxCheckoutModal({ order, onOutcome, onCancel }) {
       style={{
         position: 'fixed',
         inset: 0,
-        background: 'rgba(15, 23, 42, 0.55)',
+        background: 'rgba(39, 51, 46, 0.45)',
+        backdropFilter: 'blur(4px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -38,7 +39,7 @@ export default function SandboxCheckoutModal({ order, onOutcome, onCancel }) {
         zIndex: 60,
       }}
     >
-      <div className="card card-pad" style={{ width: '100%', maxWidth: 440, background: '#fff' }}>
+      <div className="glass-card card-pad" style={{ width: '100%', maxWidth: 440, background: 'var(--surface)' }}>
         <div className="flex-between mb-16">
           <span className="badge badge-pending">Demo Sandbox · ₹0 Real Money</span>
           <span className="text-sm text-dim mono">{order.order_id}</span>
@@ -53,7 +54,7 @@ export default function SandboxCheckoutModal({ order, onOutcome, onCancel }) {
 
         <div
           style={{
-            background: '#F4F6FB',
+            background: 'var(--surface-2)',
             borderRadius: 10,
             padding: '12px 14px',
             marginBottom: 16,

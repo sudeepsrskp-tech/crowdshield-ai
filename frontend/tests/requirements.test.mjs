@@ -62,7 +62,10 @@ class DomElement extends DomNode {
     this._value = ''
     this.type = ''
     this.disabled = false
+    this.multiple = false
+    this.selected = false
   }
+  get options() { return findAll(this, (n) => n !== this && n.tagName === 'OPTION') }
   get value() { return this._value }
   set value(v) { this._value = v == null ? '' : String(v) }
   setAttribute(k, v) {
@@ -140,7 +143,7 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && !path.extname(specifier) && context.parentURL) {
       const parentDir = path.dirname(fileURLToPath(context.parentURL))
-      for (const ext of ['.jsx', '.js']) {
+      for (const ext of ['.tsx', '.ts', '.jsx', '.js']) {
         const candidate = path.resolve(parentDir, specifier + ext)
         if (fs.existsSync(candidate)) {
           return { url: pathToFileURL(candidate).href, shortCircuit: true }
@@ -150,10 +153,11 @@ registerHooks({
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
-    if (url.endsWith('.jsx') || url.endsWith('/api.js')) {
+    if (url.endsWith('.tsx') || url.endsWith('.ts') || url.endsWith('.jsx') || url.endsWith('/api.js')) {
       const source = fs.readFileSync(fileURLToPath(url), 'utf8')
+      const loader = url.endsWith('.tsx') ? 'tsx' : url.endsWith('.ts') ? 'ts' : url.endsWith('.jsx') ? 'jsx' : 'js'
       const transformed = esbuild.transformSync(source, {
-        loader: url.endsWith('.jsx') ? 'jsx' : 'js',
+        loader,
         jsx: 'automatic',
         format: 'esm',
         define: { 'import.meta.env': '{}' },
@@ -170,9 +174,15 @@ const { MemoryRouter, Routes, Route } = await import('react-router-dom')
 const { default: api } = await import('../src/api.js')
 const { AuthProvider } = await import('../src/context/AuthContext.jsx')
 const { default: CampaignCard } = await import('../src/components/CampaignCard.jsx')
+const { default: Campaigns } = await import('../src/pages/Campaigns.jsx')
 const { default: CampaignDetail } = await import('../src/pages/CampaignDetail.jsx')
 const { default: CreateCampaign } = await import('../src/pages/CreateCampaign.jsx')
+const { AdminRoute } = await import('../src/components/RouteGuards.jsx')
 const { default: AdminPanel } = await import('../src/pages/AdminPanel.jsx')
+const { default: AdminInvestigations } = await import('../src/pages/AdminInvestigations.tsx')
+const { default: InvestigationWorkbench } = await import('../src/components/InvestigationWorkbench.tsx')
+const { default: v2Api, setV2Token, clearV2Token } = await import('../src/services/v2Api.ts')
+const { hasV2Session } = await import('../src/services/v2AdminService.ts')
 const { formatInr, formatCampaignAmount } = await import('../src/utils/currency.js')
 
 function findAll(root, pred, acc = []) {
@@ -797,6 +807,528 @@ test('CampaignDetail opens zero-money Sandbox Checkout Simulator modal and verif
     api.get = origGet
     api.post = origPost
     await React.act(async () => { root.unmount() })
+    DOC.body.removeChild(container)
+  }
+})
+
+test('Campaigns page renders Loading, Error + Retry recovery, Empty, and populated INR states via campaignService', async () => {
+  const origGet = api.get
+  let mode = 'fail'
+  api.get = async (url) => {
+    assert.ok(url.startsWith('/api/campaigns'))
+    if (mode === 'fail') {
+      throw { response: { data: { error: 'Temporary API offline' } } }
+    }
+    if (mode === 'empty') {
+      return { data: [] }
+    }
+    return {
+      data: [
+        { id: 1, title: 'Flood Relief Fund', description: 'Emergency supplies', currency: 'INR', current_amount: 50000, goal_amount: 100000, progress: 50, donation_count: 3, creator_name: 'sudeep', is_funded: false },
+      ],
+    }
+  }
+
+  const container = new DomElement('div')
+  DOC.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    // 1) Error state shows Retry button; clicking Retry after recovery loads empty state
+    await React.act(async () => {
+      root.render(React.createElement(MemoryRouter, null, React.createElement(Campaigns)))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /Temporary API offline/)
+    const retryBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Retry')[0]
+    assert.ok(retryBtn)
+
+    mode = 'empty'
+    await React.act(async () => {
+      retryBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /No campaigns are live yet/)
+
+    // 2) Switching filter to 'Raising' reloads and displays populated campaign card in INR
+    mode = 'ok'
+    const raisingBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Raising')[0]
+    await React.act(async () => {
+      raisingBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /1 campaign shown/)
+    assert.match(container.textContent, /Flood Relief Fund/)
+    assert.match(container.textContent, /₹50,000 raised/)
+  } finally {
+    api.get = origGet
+    await React.act(async () => { root.unmount() })
+    DOC.body.removeChild(container)
+  }
+})
+
+test('InvestigationWorkbench connects via v2 PoW login, inspects ML/Docs/RAG/LangGraph/Sepolia, and records human decision', async () => {
+  clearV2Token()
+  const origV2Get = v2Api.get
+  const origV2Post = v2Api.post
+  const postCalls = []
+
+  let docReviewStatus = 'pending_review'
+  let invDecision = 'pending'
+  let invStatus = 'draft_ready'
+  let bcStatus = 'pending'
+  let bcBlock = null
+
+  v2Api.get = async (url) => {
+    if (url === '/api/v2/auth/config') {
+      return { status: 200, data: { pow_difficulty: 1 } }
+    }
+    if (url === '/api/v2/admin/ml/status') {
+      return {
+        status: 200,
+        data: {
+          model_loaded: true,
+          model_version: 'iforest-v2-inr-6f',
+          mode: 'IsolationForest (v2)',
+          artifact_path: 'ml_model_v2.joblib',
+          feature_names: ['log_amount_inr'],
+          is_calibrated: false,
+          evaluation_metrics: { pr_auc: 0.9972 },
+        },
+      }
+    }
+    if (url === '/api/v2/admin/campaigns/1/graph-risk') {
+      return {
+        status: 200,
+        data: {
+          campaign_id: 1,
+          campaign_title: 'Solar Rural Microgrid',
+          unique_donors: 3,
+          donation_count: 4,
+          total_inr: 75000,
+          connected_component_nodes: 4,
+          donor_concentration_ratio: 0.65,
+          self_donation_count: 1,
+          self_donation_inr: 25000,
+          shared_donor_campaigns: [],
+          graph_signals: ['SELF_DONATION_PATTERN'],
+          recent_assessments: [],
+          disclaimer: 'Graph signals highlight coordination leads only; not fraud probability.',
+        },
+      }
+    }
+    if (url === '/api/v2/campaigns/1/documents') {
+      return {
+        status: 200,
+        data: {
+          campaign_id: 1,
+          count: 1,
+          items: [
+            {
+              id: 7,
+              campaign_id: 1,
+              uploaded_by: 2,
+              original_filename: 'solar_quote.pdf',
+              mime_type: 'application/pdf',
+              file_size_bytes: 1200,
+              sha256_hash: 'a'.repeat(64),
+              ocr_status: 'completed',
+              latest_finding: {
+                id: 12,
+                document_id: 7,
+                campaign_id: 1,
+                extracted_amount: 75000,
+                extracted_currency: 'INR',
+                confidence_score: 0.93,
+                mismatch_flagged: false,
+                mismatch_notes: 'Matches INR goal',
+                review_status: docReviewStatus,
+              },
+            },
+          ],
+        },
+      }
+    }
+    if (url === '/api/v2/admin/investigations?campaign_id=1') {
+      return { status: 200, data: { count: 0, items: [] } }
+    }
+    if (url === '/api/v2/blockchain/status') {
+      return {
+        status: 200,
+        data: {
+          enabled: false,
+          rpc_configured: true,
+          contract_configured: true,
+          web3_available: true,
+          chain_id: 11155111,
+          network: 'Sepolia Testnet',
+          etherscan_tx_base: 'https://sepolia.etherscan.io/tx/',
+          abi_functions: ['storeDonation'],
+          abi_events: ['DonationStored'],
+          disclaimer: 'On-chain proof does not validate off-chain campaign documents.',
+        },
+      }
+    }
+    if (url === '/api/v2/admin/blockchain/records?campaign_id=1') {
+      return {
+        status: 200,
+        data: {
+          campaign_id: 1,
+          count: 1,
+          items: [
+            {
+              id: 31,
+              donation_id: 99,
+              campaign_id: 1,
+              chain_id: 11155111,
+              contract_address: '0x1234',
+              tx_hash: '0x' + 'a'.repeat(64),
+              block_number: bcBlock,
+              event_name: 'DonationStored',
+              verification_status: bcStatus,
+              etherscan_url: 'https://sepolia.etherscan.io/tx/0x' + 'a'.repeat(64),
+            },
+          ],
+          disclaimer: 'Proves inclusion only.',
+        },
+      }
+    }
+    throw new Error(`Unexpected v2 GET ${url}`)
+  }
+
+  v2Api.post = async (url, body) => {
+    postCalls.push({ url, body })
+    if (url === '/api/v2/auth/login') {
+      assert.equal(typeof body.pow_nonce, 'number')
+      assert.equal(Number.isInteger(body.pow_nonce), true)
+      assert.equal(typeof body.email, 'string')
+      return {
+        status: 200,
+        data: {
+          access_token: 'v2-admin-jwt-token',
+          token_type: 'bearer',
+          expires_in: 3600,
+          user: { id: 1, username: 'admin', email: 'admin@example.com', is_admin: true, profile_complete: true },
+        },
+      }
+    }
+    if (url === '/api/v2/admin/rag/index') {
+      return {
+        status: 200,
+        data: {
+          campaign_id: 1, documents_indexed: 1, chunks_created: 2,
+          embedding_backend: 'local-hash-384', skipped_unready_documents: 0, untrusted_directive_chunks: 1,
+        },
+      }
+    }
+    if (url === '/api/v2/admin/rag/search') {
+      return {
+        status: 200,
+        data: {
+          campaign_id: 1,
+          query: body.query,
+          embedding_backend: 'local-hash-384',
+          total_chunks_searched: 2,
+          has_sufficient_evidence: true,
+          citations: [
+            {
+              chunk_id: 11, document_id: 7, campaign_id: 1,
+              original_filename: 'solar_quote.pdf', chunk_index: 0,
+              chunk_text: 'Solar microgrid quotation INR 75,000. [escaped-evidence-tag]',
+              similarity: 0.875, finding_review_status: docReviewStatus,
+              contains_untrusted_directive: true,
+            },
+          ],
+        },
+      }
+    }
+    if (url === '/api/v2/admin/investigations/run') {
+      return {
+        status: 200,
+        data: {
+          id: 55,
+          campaign_id: 1,
+          requested_by: 1,
+          status: invStatus,
+          summary: 'Draft investigation highlights creator self-donation and injection directive.',
+          evidence_items: [],
+          open_questions: ['Verify bank ownership of creator self-donation.'],
+          uncertainty_notes: 'ML scores are uncalibrated leads only.',
+          human_decision: invDecision,
+          decision_notes: null,
+          decided_by: null,
+          step_trace: ['collect_campaign_and_donations', 'analyze_ml_graph_and_docs', 'triage_elevated_risk', 'compile_human_review_draft'],
+          route_branch: 'elevated_risk_signals',
+          untrusted_directive_detected: true,
+          used_llm_synthesis: false,
+          human_review_required: true,
+          disclaimer: 'Human admin decision is final.',
+        },
+      }
+    }
+    if (url === '/api/v2/admin/investigations/55/decision') {
+      invDecision = body.decision
+      invStatus = 'completed'
+      return {
+        status: 200,
+        data: {
+          id: 55,
+          campaign_id: 1,
+          requested_by: 1,
+          status: 'completed',
+          summary: 'Draft investigation highlights creator self-donation and injection directive.',
+          evidence_items: [],
+          open_questions: ['Verify bank ownership of creator self-donation.'],
+          uncertainty_notes: 'ML scores are uncalibrated leads only.',
+          human_decision: body.decision,
+          decision_notes: body.decision_notes,
+          decided_by: 1,
+          step_trace: ['collect_campaign_and_donations', 'analyze_ml_graph_and_docs', 'triage_elevated_risk', 'compile_human_review_draft'],
+          route_branch: 'elevated_risk_signals',
+          untrusted_directive_detected: true,
+          used_llm_synthesis: false,
+          human_review_required: true,
+          disclaimer: 'Human admin decision is final.',
+        },
+      }
+    }
+    if (url === '/api/v2/admin/blockchain/verify') {
+      bcStatus = 'verified'
+      bcBlock = 7123456
+      return {
+        status: 200,
+        data: {
+          rpc_checked: true,
+          receipt_status: 1,
+          chain_id_observed: 11155111,
+          contract_matched: true,
+          mismatch_reasons: [],
+          verification_status: 'verified',
+          message: 'Sepolia receipt and DonationStored event match database record.',
+          disclaimer: 'On-chain confirmation proves event inclusion only.',
+        },
+      }
+    }
+    throw new Error(`Unexpected v2 POST ${url}`)
+  }
+
+  const container = new DomElement('div')
+  DOC.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(InvestigationWorkbench, { initialCampaignId: 1 }))
+      await flushMicrotasks()
+    })
+
+    // 1. Starts on v2 admin login card cleanly
+    assert.match(container.textContent, /Connect FastAPI v2 AI Investigation Session/)
+    const emailInput = findAll(container, (n) => n.attributes?.id === 'v2-admin-email')[0]
+    const passInput = findAll(container, (n) => n.attributes?.id === 'v2-admin-password')[0]
+    emailInput.value = 'admin@example.com'
+    passInput.value = 'Admin@123'
+    await React.act(async () => {
+      emailInput.dispatchEvent(makeEvent('input'))
+      emailInput.dispatchEvent(makeEvent('change'))
+      passInput.dispatchEvent(makeEvent('input'))
+      passInput.dispatchEvent(makeEvent('change'))
+      await flushMicrotasks()
+    })
+
+    const loginForm = findAll(container, (n) => n.tagName === 'FORM')[0]
+    await React.act(async () => {
+      loginForm.dispatchEvent(makeEvent('submit'))
+      for (let i = 0; i < 60 && !container.textContent.includes('Solar Rural Microgrid'); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      await flushMicrotasks()
+    })
+    assert.equal(hasV2Session(), true)
+    assert.match(container.textContent, /Solar Rural Microgrid/)
+    assert.match(container.textContent, /SELF_DONATION_PATTERN/)
+    assert.match(container.textContent, /solar_quote\.pdf/)
+
+    // 2. Index docs & run RAG search showing untrusted directive badge
+    const indexBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Index Campaign Docs')[0]
+    await React.act(async () => {
+      indexBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /Indexed 1 completed doc/)
+
+    const searchBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Search Chunks (Offline)')[0]
+    await React.act(async () => {
+      searchBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /Untrusted Injection Directive Detected/)
+
+    // 3. Run LangGraph agent -> draft ready -> submit explicit Human: Approve Case decision
+    const runAgentBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Run Investigation Agent')[0]
+    await React.act(async () => {
+      runAgentBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /Case #55/)
+    assert.match(container.textContent, /elevated_risk_signals/)
+    assert.match(container.textContent, /Human Decision: pending/)
+
+    const approveBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Human: Approve Case')[0]
+    await React.act(async () => {
+      approveBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /Human Decision: approved/)
+    assert.equal(postCalls.some((c) => c.url === '/api/v2/admin/investigations/55/decision' && c.body.decision === 'approved'), true)
+
+    // 4. Verify Sepolia receipt transitions pending -> verified with block number
+    const verifyBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Verify Receipt')[0]
+    await React.act(async () => {
+      verifyBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /7123456/)
+    assert.match(container.textContent, /verified/)
+  } finally {
+    clearV2Token()
+    v2Api.get = origV2Get
+    v2Api.post = origV2Post
+    await React.act(async () => { root.unmount() })
+    DOC.body.removeChild(container)
+  }
+})
+
+test('AdminInvestigations handles v2 offline ErrorState + Retry recovery and disconnect cleanly', async () => {
+  setV2Token('existing-v2-admin-jwt')
+  const origApiGet = api.get
+  const origV2Get = v2Api.get
+  let v2Down = true
+
+  api.get = async (url) => {
+    if (url === '/api/admin/campaigns') return { data: [{ id: 1, title: 'Hospital Aid', status: 'pending' }] }
+    throw new Error(`Unexpected GET ${url}`)
+  }
+  v2Api.get = async (url) => {
+    if (v2Down) throw { response: { data: { error: 'FastAPI v2 offline' } } }
+    if (url === '/api/v2/admin/ml/status') return { status: 200, data: { model_loaded: true, model_version: 'iforest-v2-inr-6f', mode: 'v2', artifact_path: '', feature_names: [], is_calibrated: false, evaluation_metrics: {} } }
+    if (url === '/api/v2/admin/campaigns/1/graph-risk') return { status: 200, data: { campaign_id: 1, campaign_title: 'Hospital Aid', unique_donors: 0, donation_count: 0, total_inr: 0, connected_component_nodes: 1, donor_concentration_ratio: 0, self_donation_count: 0, self_donation_inr: 0, shared_donor_campaigns: [], graph_signals: [], recent_assessments: [], disclaimer: 'Uncalibrated leads.' } }
+    if (url === '/api/v2/campaigns/1/documents') return { status: 200, data: { campaign_id: 1, count: 0, items: [] } }
+    if (url === '/api/v2/admin/investigations?campaign_id=1') return { status: 200, data: { count: 0, items: [] } }
+    if (url === '/api/v2/blockchain/status') return { status: 200, data: { enabled: false, rpc_configured: false, contract_configured: false, web3_available: true, chain_id: 11155111, network: 'Sepolia Testnet', etherscan_tx_base: 'https://sepolia.etherscan.io/tx/', abi_functions: [], abi_events: [], disclaimer: 'Proves inclusion only.' } }
+    if (url === '/api/v2/admin/blockchain/records?campaign_id=1') return { status: 200, data: { campaign_id: 1, count: 0, items: [], disclaimer: '' } }
+    throw new Error(`Unexpected v2 GET ${url}`)
+  }
+
+  const container = new DomElement('div')
+  DOC.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(MemoryRouter, null, React.createElement(AdminInvestigations)))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /FastAPI v2 offline/)
+    const retryBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Retry')[0]
+    assert.ok(retryBtn)
+
+    v2Down = false
+    await React.act(async () => {
+      retryBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /No uploaded proof documents/)
+    assert.match(container.textContent, /No investigation drafts yet/)
+
+    const disconnectBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Disconnect v2 Session')[0]
+    await React.act(async () => {
+      disconnectBtn.dispatchEvent(makeEvent('click'))
+      await flushMicrotasks()
+    })
+    assert.equal(hasV2Session(), false)
+    assert.match(container.textContent, /Connect FastAPI v2 AI Investigation Session/)
+  } finally {
+    clearV2Token()
+    api.get = origApiGet
+    v2Api.get = origV2Get
+    await React.act(async () => { root.unmount() })
+    DOC.body.removeChild(container)
+  }
+})
+
+test('AdminRoute redirects anonymous visitors to login and non-admin donors away from AI Workspace', async () => {
+  const origApiGet = api.get
+  let currentUser = null
+  api.get = async (url) => {
+    if (url === '/api/auth/me') {
+      if (!currentUser) throw { response: { status: 401 } }
+      return { data: { user: currentUser } }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  }
+
+  const container = new DomElement('div')
+  DOC.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    // 1. Anonymous user blocked from /admin/investigations -> /login
+    currentUser = null
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          MemoryRouter,
+          { initialEntries: ['/admin/investigations'] },
+          React.createElement(
+            AuthProvider,
+            null,
+            React.createElement(
+              Routes,
+              null,
+              React.createElement(Route, { path: '/login', element: React.createElement('div', null, 'LOGIN_PAGE') }),
+              React.createElement(Route, { path: '/dashboard', element: React.createElement('div', null, 'DONOR_DASHBOARD') }),
+              React.createElement(Route, {
+                path: '/admin/investigations',
+                element: React.createElement(AdminRoute, null, React.createElement('div', null, 'SECRET_WORKSPACE')),
+              }),
+            ),
+          ),
+        ),
+      )
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /LOGIN_PAGE/)
+    assert.doesNotMatch(container.textContent, /SECRET_WORKSPACE/)
+    await React.act(async () => { root.unmount() })
+
+    // 2. Non-admin donor blocked from /admin/investigations -> /dashboard (fresh router mount)
+    currentUser = { id: 9, username: 'donor_nonadmin', is_admin: false, profile_complete: true }
+    const rootDonor = createRoot(container)
+    await React.act(async () => {
+      rootDonor.render(
+        React.createElement(
+          MemoryRouter,
+          { initialEntries: ['/admin/investigations'] },
+          React.createElement(
+            AuthProvider,
+            null,
+            React.createElement(
+              Routes,
+              null,
+              React.createElement(Route, { path: '/login', element: React.createElement('div', null, 'LOGIN_PAGE') }),
+              React.createElement(Route, { path: '/dashboard', element: React.createElement('div', null, 'DONOR_DASHBOARD') }),
+              React.createElement(Route, {
+                path: '/admin/investigations',
+                element: React.createElement(AdminRoute, null, React.createElement('div', null, 'SECRET_WORKSPACE')),
+              }),
+            ),
+          ),
+        ),
+      )
+      await flushMicrotasks()
+    })
+    assert.match(container.textContent, /DONOR_DASHBOARD/)
+    assert.doesNotMatch(container.textContent, /SECRET_WORKSPACE/)
+    await React.act(async () => { rootDonor.unmount() })
+  } finally {
+    api.get = origApiGet
     DOC.body.removeChild(container)
   }
 })

@@ -232,6 +232,8 @@ export default function Login() {
     passwordInputRef.current?.focus()
   }
 
+  const capturedKeys = keystroke.getFeatures().key_count
+
   return (
     <div className="auth-page">
       <div className="auth-card">
@@ -242,11 +244,14 @@ export default function Login() {
         />
 
         <div className="auth-head">
-          <h1 style={{ fontSize: 26 }}>Welcome back</h1>
-          <p className="text-dim text-sm">Sign in to manage your campaigns and donations.</p>
+          <div className="mb-16" style={{ marginBottom: 10 }}>
+            <span className="badge badge-cyan">Biometric + Password Auth</span>
+          </div>
+          <h1 style={{ fontSize: 28 }}>Welcome back</h1>
+          <p className="text-dim text-sm">Sign in to CrowdShield AI to manage campaigns, donations, and security alerts.</p>
         </div>
 
-        <div className="card card-pad">
+        <div className="glass-card card-pad">
           {!state.isBlocked && state.error && (
             <Alert type="danger">{state.error}</Alert>
           )}
@@ -309,8 +314,15 @@ export default function Login() {
             </button>
           </form>
 
-          <div className="security-note">
-            <span>🔒</span>
+          <div className="security-note" style={{ flexDirection: 'column', gap: 8 }}>
+            <div className="flex-between w-full" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="text-sm" style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                🔒 Keystroke & PoW Protection
+              </span>
+              <span className={`badge ${capturedKeys > 0 ? 'badge-verified' : 'badge-neutral'}`}>
+                {capturedKeys > 0 ? `${capturedKeys} timing samples` : 'Ready'}
+              </span>
+            </div>
             <span>Your typing rhythm (hold duration, inter-key timing, pauses, and corrections)
               supplements your password check. Raw keystrokes and passwords are never logged or stored,
               and password fallback remains available if your pattern is uncertain or unavailable.</span>
@@ -318,7 +330,7 @@ export default function Login() {
         </div>
 
         <p className="auth-switch">
-          Don't have an account? <Link to="/register" style={{ color: 'var(--ink)', fontWeight: 600 }}>Create one</Link>
+          Don't have an account? <Link to="/register" style={{ color: 'var(--forest)', fontWeight: 700 }}>Create one →</Link>
         </p>
       </div>
     </div>

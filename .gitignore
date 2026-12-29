@@ -1,9 +1,15 @@
 # Backend
 backend/.env
+.env.docker
 backend/venv/
+backend/myenv/
+backend/private_uploads/
 backend/__pycache__/
 backend/**/__pycache__/
 backend/*.pyc
+*.db
+*.sqlite3
+.pytest_cache/
 
 # Frontend
 frontend/node_modules/
@@ -11,3 +17,35 @@ frontend/dist/
 
 # OS
 .DS_Store
+
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+!.env.docker.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Backup and temporary log files
+*.bak
+*.backup
+*.old
+*.log
+temp/
+
+# Python environments and cache
+.venv/
+venv/
+myenv/
+__pycache__/
+*.py[cod]
+
+# Build and dependency folders
+node_modules/
+dist/
+build/
+
+# Sensitive uploads
+private_uploads/
+uploads/

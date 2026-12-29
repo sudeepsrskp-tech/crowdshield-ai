@@ -1,0 +1,10 @@
+# Verified non-secret synthetic dummy test fixtures ("rzp_secret_123456") in
+# historical commit de4cd8870352609fdd2905cd7495630442ee9c4f only.
+# Working-tree fixtures in backend/tests/test_api.py were replaced with unambiguous
+# non-secret values; these historical fingerprints matched zero local/env credentials.
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:335
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:351
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:380
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:436
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:1116
+de4cd8870352609fdd2905cd7495630442ee9c4f:backend/tests/test_api.py:generic-api-key:1320

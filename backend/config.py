@@ -14,10 +14,14 @@ def _bool(name, default="False"):
 
 
 class Config:
-    # Flask
+    # Flask & Shared JWT Auth
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-insecure-key")
+    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "").strip()
+    JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256").strip() or "HS256"
+    JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
     DEBUG = _bool("FLASK_DEBUG", "True")
     FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+    TRUST_PROXY_HEADERS = _bool("TRUST_PROXY_HEADERS", "False")
 
     # MySQL
     MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")
@@ -25,6 +29,10 @@ class Config:
     MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
     MYSQL_DB = os.getenv("MYSQL_DB", "crowdfunding_db")
     MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
+
+    # PostgreSQL / SQLAlchemy (CrowdShield AI ORM + Alembic)
+    DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+    VECTOR_EMBEDDING_DIM = int(os.getenv("VECTOR_EMBEDDING_DIM", "384"))
 
     # Blockchain
     BLOCKCHAIN_ENABLED = _bool("BLOCKCHAIN_ENABLED", "False")
@@ -64,6 +72,42 @@ class Config:
     FRAUD_FREQUENCY_THRESHOLD = int(os.getenv("FRAUD_FREQUENCY_THRESHOLD", "4"))
     FRAUD_PAYMENT_FAILURES_THRESHOLD = int(os.getenv("FRAUD_PAYMENT_FAILURES_THRESHOLD", "3"))
     FRAUD_RAPID_CHANGES_THRESHOLD = int(os.getenv("FRAUD_RAPID_CHANGES_THRESHOLD", "3"))
+
+    # Private document uploads, Celery/Redis async worker, and OCR
+    PRIVATE_UPLOAD_DIR = os.getenv(
+        "PRIVATE_UPLOAD_DIR",
+        os.path.join(os.path.dirname(__file__), "private_uploads"),
+    ).strip()
+    MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
+    REDIS_URL = os.getenv("REDIS_URL", "").strip()
+    CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "").strip()
+    CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "").strip()
+    CELERY_TASK_ALWAYS_EAGER = _bool("CELERY_TASK_ALWAYS_EAGER", "False")
+    TESSERACT_CMD = os.getenv("TESSERACT_CMD", "").strip()
+
+    # Bounded LLM & Embeddings (Phase 10 - keep real API keys in .env only)
+    LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").strip().lower() or "openai"
+    LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
+    LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").strip()
+    _DEFAULT_CHAT_MODELS = {
+        "openai": "gpt-4o-mini",
+        "gemini": "gemini-2.5-flash",
+        "ollama": "llama3.2",
+    }
+    _DEFAULT_EMB_MODELS = {
+        "openai": "text-embedding-3-small",
+        "gemini": "gemini-embedding-001",
+        "ollama": "nomic-embed-text",
+    }
+    LLM_MODEL = os.getenv("LLM_MODEL", "").strip() or _DEFAULT_CHAT_MODELS.get(LLM_PROVIDER, "gpt-4o-mini")
+    LLM_EMBEDDING_MODEL = (
+        os.getenv("LLM_EMBEDDING_MODEL", "").strip()
+        or _DEFAULT_EMB_MODELS.get(LLM_PROVIDER, "text-embedding-3-small")
+    )
+    LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+    LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "20.0"))
+    LLM_MAX_INPUT_TOKENS = int(os.getenv("LLM_MAX_INPUT_TOKENS", "3000"))
+    LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "700"))
 
     CONTRACT_ABI = [
         {"inputs": [], "stateMutability": "nonpayable", "type": "constructor"},

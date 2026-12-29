@@ -109,7 +109,16 @@ def api_blockchain_status():
         "enabled": Config.BLOCKCHAIN_ENABLED,
         "connected": blockchain.connected,
         "network": stats.get("network", "Not configured"),
+        "chain_id": stats.get("chain_id"),
         "block": stats.get("block", 0),
         "total_txns": stats.get("total", 0),
         "error": stats.get("error"),
+    })
+
+
+@donations_bp.route("/api/blockchain-health", methods=["GET"])
+def api_blockchain_health():
+    return jsonify({
+        "enabled": Config.BLOCKCHAIN_ENABLED,
+        **blockchain.get_health(),
     })

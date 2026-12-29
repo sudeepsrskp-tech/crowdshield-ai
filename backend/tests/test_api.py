@@ -331,8 +331,8 @@ class ApiRoutesTests(unittest.TestCase):
 
         # Incomplete profile cannot create payment order
         with patch("routes.payments.query_db", return_value={"username": "donor1", "email": "d@ex.com", "profile_complete": 0, "is_admin": 0}), \
-             patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
-             patch("config.Config.RAZORPAY_KEY_SECRET", "rzp_secret_123456"):
+             patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
+             patch("config.Config.RAZORPAY_KEY_SECRET", "test-mock-key-only-000"):
             res_inc = self.client.post("/api/payments/create-order", json={"campaign_id": 1, "amount": 250, "payment_method": "upi"})
         self.assertEqual(res_inc.status_code, 403)
         self.assertEqual(res_inc.get_json()["code"], "profile_incomplete")
@@ -347,8 +347,8 @@ class ApiRoutesTests(unittest.TestCase):
             {"username": "donor1", "email": "d@ex.com", "profile_complete": 1, "is_admin": 0},
             funded_campaign,
         ]), \
-             patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
-             patch("config.Config.RAZORPAY_KEY_SECRET", "rzp_secret_123456"):
+             patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
+             patch("config.Config.RAZORPAY_KEY_SECRET", "test-mock-key-only-000"):
             res_funded = self.client.post("/api/payments/create-order", json={"campaign_id": 1, "amount": 250, "payment_method": "upi"})
         self.assertEqual(res_funded.status_code, 400)
         self.assertIn("goal", res_funded.get_json()["error"].lower())
@@ -377,10 +377,10 @@ class ApiRoutesTests(unittest.TestCase):
         mock_conn2 = MagicMock()
         mock_conn2.cursor.return_value.__enter__.return_value = mock_cur2
 
-        secret = "rzp_secret_123456"
+        secret = "test-mock-key-only-000"
         sig = hmac.new(secret.encode("utf-8"), b"order_Rzp001|pay_Rzp001", hashlib.sha256).hexdigest()
         provider_pay = {"id": "pay_Rzp001", "order_id": "order_Rzp001", "status": "captured", "amount": 25000, "currency": "INR", "method": "upi"}
-        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
+        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
              patch("config.Config.RAZORPAY_KEY_SECRET", secret), \
              patch("config.Config.RAZORPAY_VERIFY_PROVIDER_API", True), \
              patch("routes.payments.pg.fetch_provider_payment", return_value=provider_pay), \
@@ -433,10 +433,10 @@ class ApiRoutesTests(unittest.TestCase):
         mock_conn = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        secret = "rzp_secret_123456"
+        secret = "test-mock-key-only-000"
         sig = hmac.new(secret.encode("utf-8"), b"order_Rzp002|pay_Rzp002", hashlib.sha256).hexdigest()
         provider_pay = {"id": "pay_Rzp002", "order_id": "order_Rzp002", "status": "captured", "amount": 2500000, "currency": "INR", "method": "card"}
-        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
+        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
              patch("config.Config.RAZORPAY_KEY_SECRET", secret), \
              patch("config.Config.RAZORPAY_VERIFY_PROVIDER_API", True), \
              patch("routes.payments.pg.fetch_provider_payment", return_value=provider_pay), \
@@ -1113,12 +1113,12 @@ class ResponsibleFraudRiskTests(unittest.TestCase):
         mock_cur.lastrowid = 88
         mock_conn = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
-        secret = "rzp_secret_123456"
+        secret = "test-mock-key-only-000"
         sig = hmac.new(secret.encode("utf-8"), b"order_Risk1|pay_Risk1", hashlib.sha256).hexdigest()
         provider_pay = {"id": "pay_Risk1", "order_id": "order_Risk1", "status": "captured", "amount": 30000000, "currency": "INR", "method": "netbanking"}
         with self.client.session_transaction() as sess:
             sess["user_id"] = 8
-        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
+        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
              patch("config.Config.RAZORPAY_KEY_SECRET", secret), \
              patch("config.Config.RAZORPAY_VERIFY_PROVIDER_API", True), \
              patch("routes.payments.pg.fetch_provider_payment", return_value=provider_pay), \
@@ -1317,10 +1317,10 @@ class CurrencyInrTests(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
         # Verified Rs 8,500 INR payment (= $100 USD at rate 85) passes $100 to ML model and credits 100.0 USD to campaign
-        secret = "rzp_secret_123456"
+        secret = "test-mock-key-only-000"
         sig = hmac.new(secret.encode("utf-8"), b"order_UsdCamp1|pay_UsdCamp1", hashlib.sha256).hexdigest()
         provider_pay = {"id": "pay_UsdCamp1", "order_id": "order_UsdCamp1", "status": "captured", "amount": 850000, "currency": "INR", "method": "upi"}
-        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_123456"), \
+        with patch("config.Config.RAZORPAY_KEY_ID", "rzp_test_dummy_id_000"), \
              patch("config.Config.RAZORPAY_KEY_SECRET", secret), \
              patch("config.Config.RAZORPAY_VERIFY_PROVIDER_API", True), \
              patch("routes.payments.pg.fetch_provider_payment", return_value=provider_pay), \

@@ -2,6 +2,7 @@
 # 6-hour auto-block on suspicious typing or 3 failed passwords), logout, profile, password.
 
 from datetime import datetime, timedelta
+import re
 from flask import Blueprint, request, session, jsonify, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -9,13 +10,31 @@ from db import get_db, query_db
 from config import Config
 import keystroke as ks
 import fraud_risk as fr
+from utils.decorators import validate_flask_live_session
+from utils.rate_limit import SlidingWindowLimiter
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 _SCHEMA_VERIFIED = False
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_LOGIN_LIMITER = SlidingWindowLimiter(max_requests=25, window_seconds=60)
+_REGISTER_LIMITER = SlidingWindowLimiter(max_requests=15, window_seconds=60)
+_PASSWORD_CHANGE_LIMITER = SlidingWindowLimiter(max_requests=5, window_seconds=300)
+
+
+def _client_ip() -> str:
+    if Config.TRUST_PROXY_HEADERS:
+        forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return request.remote_addr or "local"
+
+
+def _rate_limits_enabled() -> bool:
+    return (not current_app.config.get("TESTING")) or bool(current_app.config.get("ENFORCE_SECURITY_GUARDS"))
 
 
 def _ensure_keystroke_schema():
-    """Idempotently add extended biometric columns on live MySQL if missing."""
+    """Idempotently add extended biometric and session revocation columns on live MySQL if missing."""
     global _SCHEMA_VERIFIED
     if _SCHEMA_VERIFIED or current_app.config.get("TESTING"):
         return
@@ -26,6 +45,10 @@ def _ensure_keystroke_schema():
             cur.execute("SHOW COLUMNS FROM users LIKE 'failed_login_attempts'")
             if not cur.fetchone():
                 cur.execute("ALTER TABLE users ADD COLUMN failed_login_attempts INT NOT NULL DEFAULT 0 AFTER profile_complete")
+
+            cur.execute("SHOW COLUMNS FROM users LIKE 'token_version'")
+            if not cur.fetchone():
+                cur.execute("ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1 AFTER failed_login_attempts")
 
             cur.execute("SHOW COLUMNS FROM keystroke_profiles LIKE 'protected_profile'")
             if not cur.fetchone():
@@ -204,9 +227,13 @@ def _complete_login_response(user, biometric_status, fallback_reason=None, extra
     if int(user.get("failed_login_attempts") or 0) > 0:
         query_db("UPDATE users SET failed_login_attempts=0 WHERE id=%s", (user["id"],), commit=True)
 
+    # Clear prior cookie keys first to prevent session fixation attacks.
+    session.clear()
+    session.permanent = True
     session["user_id"] = user["id"]
     session["username"] = user["username"]
     session["is_admin"] = bool(user["is_admin"])
+    session["token_version"] = int(user.get("token_version") or 1)
 
     body = {
         "authenticated": True,
@@ -238,6 +265,11 @@ def auth_config():
 @auth_bp.route("/register", methods=["POST"])
 def register():
     _ensure_keystroke_schema()
+    if _rate_limits_enabled():
+        allowed, retry_after = _REGISTER_LIMITER.allow(_client_ip())
+        if not allowed:
+            return jsonify({"error": f"Too many registration attempts. Please try again in {retry_after}s."}), 429
+
     data = request.get_json(force=True) or {}
     username = (data.get("username") or "").strip()
     email = (data.get("email") or "").strip().lower()
@@ -249,8 +281,12 @@ def register():
         return jsonify({"error": "Invalid proof-of-work nonce."}), 400
     if not username or not email or not password:
         return jsonify({"error": "Username, email and password are required."}), 400
-    if len(password) < 6:
-        return jsonify({"error": "Password must be at least 6 characters."}), 400
+    if len(username) < 3 or len(username) > 50:
+        return jsonify({"error": "Username must be between 3 and 50 characters."}), 400
+    if len(email) > 120 or not _EMAIL_RE.match(email):
+        return jsonify({"error": "Please provide a valid email address."}), 400
+    if len(password) < 6 or len(password) > 128:
+        return jsonify({"error": "Password must be between 6 and 128 characters."}), 400
 
     existing = query_db("SELECT id FROM users WHERE username=%s OR email=%s", (username, email), one=True)
     if existing:
@@ -262,10 +298,15 @@ def register():
         return jsonify({"error": "Proof-of-work verification failed. Please try again."}), 400
 
     password_hash = generate_password_hash(password)
-    user_id = query_db(
-        "INSERT INTO users (username, email, password_hash) VALUES (%s,%s,%s)",
-        (username, email, password_hash), commit=True,
-    )
+    try:
+        user_id = query_db(
+            "INSERT INTO users (username, email, password_hash) VALUES (%s,%s,%s)",
+            (username, email, password_hash), commit=True,
+        )
+    except Exception as exc:
+        if "duplicate" in str(exc).lower() or "1062" in str(exc) or "unique" in str(exc).lower():
+            return jsonify({"error": "Username or email already taken."}), 409
+        raise
 
     # Store protected baseline profile only from clean typing samples (no long-press outliers)
     enrolled = (
@@ -291,9 +332,16 @@ def register():
 @auth_bp.route("/login", methods=["POST"])
 def login():
     _ensure_keystroke_schema()
+    if _rate_limits_enabled():
+        allowed, retry_after = _LOGIN_LIMITER.allow(_client_ip())
+        if not allowed:
+            return jsonify({"error": f"Too many sign-in attempts. Please wait {retry_after}s and try again."}), 429
+
     data = request.get_json(force=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
+    if not email or not password:
+        return jsonify({"error": "Email and password are required."}), 400
     sample = ks.features_from_payload(data.get("keystroke"))
     pow_nonce = _parse_pow_nonce(data.get("pow_nonce"))
     use_fallback = bool(data.get("use_fallback"))
@@ -443,10 +491,16 @@ def logout():
 def me():
     if "user_id" not in session:
         return jsonify({"user": None}), 200
-    user = query_db("SELECT * FROM users WHERE id=%s", (session["user_id"],), one=True)
-    if not user:
-        session.clear()
-        return jsonify({"user": None}), 200
+    if current_app.config.get("ENFORCE_LIVE_SESSION_CHECK") or not current_app.config.get("TESTING"):
+        user, err = validate_flask_live_session()
+        if err or not user:
+            session.clear()
+            return jsonify({"user": None}), 200
+    else:
+        user = query_db("SELECT * FROM users WHERE id=%s", (session["user_id"],), one=True)
+        if not user:
+            session.clear()
+            return jsonify({"user": None}), 200
     return jsonify({"user": {
         "id": user["id"], "username": user["username"], "email": user["email"],
         "is_admin": bool(user["is_admin"]), "profile_complete": bool(user["profile_complete"]),
@@ -459,8 +513,9 @@ def me():
 @auth_bp.route("/profile", methods=["PUT"])
 def update_profile():
     fr.ensure_fraud_schema()
-    if "user_id" not in session:
-        return jsonify({"error": "Authentication required."}), 401
+    live_user, err = validate_flask_live_session()
+    if err or not live_user:
+        return err
     data = request.get_json(force=True) or {}
     fields = ["full_name", "phone", "street_address", "city", "country", "bio"]
     values = [(data.get(f) or "").strip() for f in fields]
@@ -480,8 +535,10 @@ def update_profile():
 def change_password():
     _ensure_keystroke_schema()
     fr.ensure_fraud_schema()
-    if "user_id" not in session:
-        return jsonify({"error": "Authentication required."}), 401
+    live_user, err = validate_flask_live_session()
+    if err or not live_user:
+        return err
+
     data = request.get_json(force=True) or {}
     current = data.get("current_password") or ""
     new = data.get("new_password") or ""
@@ -489,12 +546,23 @@ def change_password():
 
     user = query_db("SELECT * FROM users WHERE id=%s", (session["user_id"],), one=True)
     if not user or not check_password_hash(user["password_hash"], current):
+        if _rate_limits_enabled():
+            allowed, retry_after = _PASSWORD_CHANGE_LIMITER.allow(f"pw:{session.get('user_id')}:{_client_ip()}")
+            if not allowed:
+                return jsonify({"error": f"Too many incorrect password attempts. Try again in {retry_after}s."}), 429
         return jsonify({"error": "Current password is incorrect."}), 400
-    if len(new) < 6:
-        return jsonify({"error": "New password must be at least 6 characters."}), 400
+    if len(new) < 6 or len(new) > 128:
+        return jsonify({"error": "New password must be between 6 and 128 characters."}), 400
+    if check_password_hash(user["password_hash"], new):
+        return jsonify({"error": "New password must be different from your current password."}), 400
 
-    query_db("UPDATE users SET password_hash=%s WHERE id=%s",
-             (generate_password_hash(new), session["user_id"]), commit=True)
+    next_ver = int(user.get("token_version") or 1) + 1
+    query_db(
+        "UPDATE users SET password_hash=%s, token_version=COALESCE(token_version, 1) + 1 WHERE id=%s",
+        (generate_password_hash(new), session["user_id"]),
+        commit=True,
+    )
+    session["token_version"] = next_ver
 
     # Refresh or reset keystroke baseline because a new password has a different length and rhythm
     if sample["key_count"] >= 3 and sample["long_press_count"] == 0 and sample["backspace_count"] <= 1:

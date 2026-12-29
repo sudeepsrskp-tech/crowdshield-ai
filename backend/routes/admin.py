@@ -2,8 +2,10 @@
 # campaign approval workflow, fraud monitoring, user/block management,
 # keystroke Proof-of-Work logs, blockchain panel.
 
-from flask import Blueprint, request, jsonify, session
-from db import query_db
+from datetime import datetime, timezone
+import json
+from flask import Blueprint, current_app, request, jsonify, session
+from db import get_db, query_db
 from utils.decorators import admin_required
 from blockchain import blockchain
 from ml_model import detector
@@ -11,7 +13,14 @@ from config import Config
 import fraud_risk as fr
 import currency as cur_helper
 import payment_gateway as pg
+from routes.campaigns import (
+    _count_blockchain_references,
+    _ensure_campaign_archive_schema,
+    _ensure_campaign_audit_schema,
+    enrich_campaign_permissions,
+)
 from routes.payments import process_payment_refund
+import v2_sync
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
@@ -22,21 +31,86 @@ admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 @admin_required
 def all_campaigns():
     cur_helper.ensure_currency_schema()
+    pg.ensure_payment_schema()
+    fr.ensure_fraud_schema()
+    _ensure_campaign_archive_schema()
     status = request.args.get("status")  # pending | approved | rejected | None(all)
+    archived = request.args.get("archived")  # '1'/'true' | '0'/'false' | None
+    base_select = """SELECT c.*, u.username AS creator_name,
+               (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND COALESCE(payment_status,'paid')='paid') AS donation_count,
+               (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id) AS total_donation_count,
+               (SELECT COUNT(*) FROM payment_transactions WHERE campaign_id=c.id) AS payment_count,
+               (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND COALESCE(payment_status,'paid')='refunded') AS refund_count,
+               (SELECT COUNT(*) FROM fraud_risk_events WHERE entity_type='campaign' AND entity_id=c.id AND event_type='payment_dispute') AS dispute_count,
+               (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND tx_hash IS NOT NULL AND TRIM(tx_hash) != '') AS blockchain_tx_count
+               FROM campaigns c
+               JOIN users u ON c.creator_id = u.id"""
+    where = []
+    params = []
     if status in ("pending", "approved", "rejected"):
-        rows = query_db(
-            """SELECT c.*, u.username AS creator_name FROM campaigns c
-               JOIN users u ON c.creator_id = u.id
-               WHERE c.status=%s ORDER BY c.created_at DESC""",
-            (status,),
-        )
-    else:
-        rows = query_db(
-            """SELECT c.*, u.username AS creator_name FROM campaigns c
-               JOIN users u ON c.creator_id = u.id ORDER BY c.created_at DESC"""
-        )
+        where.append("c.status=%s")
+        params.append(status)
+    if str(archived or "").lower() in ("1", "true", "yes"):
+        where.append("c.is_active=FALSE")
+    elif str(archived or "").lower() in ("0", "false", "no"):
+        where.append("c.is_active=TRUE")
+    where_sql = f" WHERE {' AND '.join(where)}" if where else ""
+    rows = query_db(f"{base_select}{where_sql} ORDER BY c.created_at DESC", tuple(params))
     for r in rows:
+        try:
+            v2_counts = v2_sync.count_v2_protected_references(r["id"])
+            r["document_count"] = max(int(r.get("document_count") or 0), int(v2_counts.get("document_count") or 0))
+            r["verified_document_count"] = max(
+                int(r.get("verified_document_count") or 0),
+                int(v2_counts.get("verified_document_count") or 0),
+            )
+            r["blockchain_count"] = max(
+                int(r.get("blockchain_tx_count") or r.get("blockchain_count") or 0),
+                int(v2_counts.get("blockchain_count") or 0),
+            )
+        except Exception:
+            pass
         cur_helper.enrich_campaign_amounts(r)
+        enrich_campaign_permissions(r)
+    return jsonify(rows)
+
+
+@admin_bp.route("/campaigns/archived", methods=["GET"])
+@admin_required
+def archived_campaigns():
+    cur_helper.ensure_currency_schema()
+    pg.ensure_payment_schema()
+    fr.ensure_fraud_schema()
+    _ensure_campaign_archive_schema()
+    rows = query_db(
+        """SELECT c.*, u.username AS creator_name,
+           (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND COALESCE(payment_status,'paid')='paid') AS donation_count,
+           (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id) AS total_donation_count,
+           (SELECT COUNT(*) FROM payment_transactions WHERE campaign_id=c.id) AS payment_count,
+           (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND COALESCE(payment_status,'paid')='refunded') AS refund_count,
+           (SELECT COUNT(*) FROM fraud_risk_events WHERE entity_type='campaign' AND entity_id=c.id AND event_type='payment_dispute') AS dispute_count,
+           (SELECT COUNT(*) FROM donations WHERE campaign_id=c.id AND tx_hash IS NOT NULL AND TRIM(tx_hash) != '') AS blockchain_tx_count
+           FROM campaigns c
+           JOIN users u ON c.creator_id = u.id
+           WHERE c.is_active=FALSE
+           ORDER BY COALESCE(c.archived_at, c.updated_at, c.created_at) DESC, c.id DESC"""
+    )
+    for r in rows:
+        try:
+            v2_counts = v2_sync.count_v2_protected_references(r["id"])
+            r["document_count"] = max(int(r.get("document_count") or 0), int(v2_counts.get("document_count") or 0))
+            r["verified_document_count"] = max(
+                int(r.get("verified_document_count") or 0),
+                int(v2_counts.get("verified_document_count") or 0),
+            )
+            r["blockchain_count"] = max(
+                int(r.get("blockchain_tx_count") or r.get("blockchain_count") or 0),
+                int(v2_counts.get("blockchain_count") or 0),
+            )
+        except Exception:
+            pass
+        cur_helper.enrich_campaign_amounts(r)
+        enrich_campaign_permissions(r)
     return jsonify(rows)
 
 
@@ -48,6 +122,7 @@ def approve_campaign(campaign_id):
         return jsonify({"error": "Campaign not found."}), 404
     query_db("UPDATE campaigns SET status='approved', reviewed_at=NOW() WHERE id=%s",
               (campaign_id,), commit=True)
+    v2_sync.sync_campaign_to_v2(campaign_id)
     query_db(
         """INSERT INTO notifications (user_id, title, message, type)
            VALUES (%s,%s,%s,'success')""",
@@ -69,6 +144,7 @@ def reject_campaign(campaign_id):
     reason = (data.get("reason") or "").strip()
     query_db("UPDATE campaigns SET status='rejected', reviewed_at=NOW() WHERE id=%s",
               (campaign_id,), commit=True)
+    v2_sync.sync_campaign_to_v2(campaign_id)
     msg = (
         f"Your campaign \"{campaign['title']}\" was reviewed and not approved for publication."
         + (f" Reason: {reason}" if reason else " Contact the admin team if you'd like more detail.")
@@ -82,15 +158,398 @@ def reject_campaign(campaign_id):
     return jsonify({"message": "Campaign rejected."})
 
 
+def _count_protected_records_mysql(cur, campaign_id):
+    cur.execute("SELECT COUNT(*) AS cnt FROM donations WHERE campaign_id=%s", (campaign_id,))
+    donations = int((cur.fetchone() or {}).get("cnt") or 0)
+
+    try:
+        cur.execute("SELECT COUNT(*) AS cnt FROM payment_transactions WHERE campaign_id=%s", (campaign_id,))
+        payments = int((cur.fetchone() or {}).get("cnt") or 0)
+    except Exception:
+        payments = 0
+
+    try:
+        cur.execute(
+            "SELECT COUNT(*) AS cnt FROM donations WHERE campaign_id=%s AND COALESCE(payment_status,'paid')='refunded'",
+            (campaign_id,),
+        )
+        don_refunds = int((cur.fetchone() or {}).get("cnt") or 0)
+    except Exception:
+        don_refunds = 0
+
+    try:
+        cur.execute(
+            "SELECT COUNT(*) AS cnt FROM payment_transactions WHERE campaign_id=%s AND status='refunded'",
+            (campaign_id,),
+        )
+        pay_refunds = int((cur.fetchone() or {}).get("cnt") or 0)
+    except Exception:
+        pay_refunds = 0
+    refunds = max(don_refunds, pay_refunds)
+
+    try:
+        cur.execute(
+            """SELECT COUNT(*) AS cnt FROM fraud_risk_events
+               WHERE event_type='payment_dispute'
+                 AND (
+                   (entity_type='campaign' AND entity_id=%s)
+                   OR (entity_type='donation' AND entity_id IN (SELECT id FROM donations WHERE campaign_id=%s))
+                   OR (entity_type='payment' AND entity_id IN (SELECT id FROM payment_transactions WHERE campaign_id=%s))
+                 )""",
+            (campaign_id, campaign_id, campaign_id),
+        )
+        disputes = int((cur.fetchone() or {}).get("cnt") or 0)
+    except Exception:
+        disputes = 0
+
+    blockchain_refs = _count_blockchain_references(cur, campaign_id)
+    v2_counts = v2_sync.count_v2_protected_references(campaign_id)
+    return {
+        "donation_count": max(donations, int(v2_counts.get("donation_count") or 0)),
+        "payment_count": max(payments, int(v2_counts.get("payment_count") or 0)),
+        "refund_count": max(refunds, int(v2_counts.get("refund_count") or 0)),
+        "dispute_count": max(disputes, int(v2_counts.get("dispute_count") or 0)),
+        "document_count": int(v2_counts.get("document_count") or 0),
+        "verified_document_count": int(v2_counts.get("verified_document_count") or 0),
+        "blockchain_count": max(blockchain_refs, int(v2_counts.get("blockchain_count") or 0)),
+    }
+
+
 @admin_bp.route("/campaigns/<int:campaign_id>/toggle-active", methods=["POST"])
 @admin_required
 def toggle_campaign(campaign_id):
-    campaign = query_db("SELECT id, is_active FROM campaigns WHERE id=%s", (campaign_id,), one=True)
+    _ensure_campaign_archive_schema()
+    campaign = query_db("SELECT id, is_active, archived_at FROM campaigns WHERE id=%s", (campaign_id,), one=True)
     if not campaign:
         return jsonify({"error": "Campaign not found."}), 404
     new_active = not bool(campaign["is_active"])
-    query_db("UPDATE campaigns SET is_active = %s WHERE id=%s", (int(new_active), campaign_id), commit=True)
-    return jsonify({"message": "Campaign status updated.", "is_active": new_active})
+    new_archived_at = None if new_active else (campaign.get("archived_at") or datetime.now(timezone.utc).replace(tzinfo=None))
+    query_db(
+        "UPDATE campaigns SET is_active = %s, archived_at = %s WHERE id=%s",
+        (int(new_active), new_archived_at, campaign_id),
+        commit=True,
+    )
+    v2_sync.sync_campaign_to_v2(campaign_id)
+    return jsonify({
+        "message": "Campaign activated." if new_active else "Campaign archived.",
+        "is_active": new_active,
+        "archived_at": new_archived_at.isoformat() if hasattr(new_archived_at, "isoformat") else new_archived_at,
+    })
+
+
+@admin_bp.route("/campaigns/<int:campaign_id>/archive", methods=["POST"])
+@admin_required
+def archive_campaign(campaign_id):
+    """Archive an existing campaign cleanly while preserving ID, history, documents, investigations, and chain refs."""
+    _ensure_campaign_archive_schema()
+    _ensure_campaign_audit_schema()
+    pg.ensure_payment_schema()
+    fr.ensure_fraud_schema()
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM campaigns WHERE id=%s FOR UPDATE", (campaign_id,))
+            campaign = cur.fetchone()
+            if not campaign:
+                conn.rollback()
+                return jsonify({"error": "Campaign not found."}), 404
+
+            counts = _count_protected_records_mysql(cur, campaign_id)
+            already_archived = not bool(campaign.get("is_active", True))
+            now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+            archived_at = campaign.get("archived_at") or now_dt
+            if not already_archived:
+                cur.execute(
+                    "UPDATE campaigns SET is_active=0, archived_at=COALESCE(archived_at, %s) WHERE id=%s",
+                    (now_dt, campaign_id),
+                )
+                details = json.dumps({
+                    "title": campaign.get("title"),
+                    "previous_status": campaign.get("status"),
+                    "preserved_donations": counts["donation_count"],
+                    "preserved_payments": counts["payment_count"],
+                    "preserved_refunds": counts["refund_count"],
+                    "preserved_disputes": counts["dispute_count"],
+                    "preserved_blockchain_records": counts["blockchain_count"],
+                })
+                cur.execute(
+                    """INSERT INTO audit_logs (actor_id, actor_role, action, entity_type, entity_id, details_json)
+                       VALUES (%s,%s,'CAMPAIGN_ARCHIVED','campaign',%s,%s)""",
+                    (int(session["user_id"]), "admin", campaign_id, details),
+                )
+                if int(campaign["creator_id"]) != int(session["user_id"]):
+                    cur.execute(
+                        """INSERT INTO notifications (user_id, title, message, type)
+                           VALUES (%s,%s,%s,'info')""",
+                        (
+                            campaign["creator_id"],
+                            "Campaign archived",
+                            f"Your campaign \"{campaign['title']}\" was archived by an administrator. Existing donations, documents, investigations, and blockchain references remain preserved.",
+                        ),
+                    )
+            elif campaign.get("archived_at") is None:
+                cur.execute("UPDATE campaigns SET archived_at=%s WHERE id=%s", (archived_at, campaign_id))
+        conn.commit()
+        v2_sync.sync_campaign_removed_in_v2(campaign_id, archived=True)
+        return jsonify({
+            "message": (
+                "Campaign is already archived."
+                if already_archived
+                else "Campaign archived. Donations, payment records, documents, investigations, and blockchain references remain preserved."
+            ),
+            "action": "archived",
+            "campaign_id": campaign_id,
+            "is_active": False,
+            "archived_at": archived_at.isoformat() if hasattr(archived_at, "isoformat") else archived_at,
+            "preserved_donations": counts["donation_count"],
+            "preserved_payments": counts["payment_count"],
+            "preserved_refunds": counts["refund_count"],
+            "preserved_disputes": counts["dispute_count"],
+            "preserved_blockchain_records": counts["blockchain_count"],
+        }), 200
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        current_app.logger.exception("Database error while archiving campaign_id=%s", campaign_id)
+        return jsonify({"error": "Could not archive campaign due to a database error."}), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@admin_bp.route("/campaigns/<int:campaign_id>/permanent-delete", methods=["DELETE"])
+@admin_required
+def permanent_delete_campaign(campaign_id):
+    """Permanently delete ONLY eligible archived campaigns after exact title confirmation."""
+    _ensure_campaign_archive_schema()
+    _ensure_campaign_audit_schema()
+    pg.ensure_payment_schema()
+    fr.ensure_fraud_schema()
+    payload = request.get_json(silent=True) or {}
+    confirm_title = payload.get("confirm_title") if isinstance(payload.get("confirm_title"), str) else ""
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM campaigns WHERE id=%s FOR UPDATE", (campaign_id,))
+            campaign = cur.fetchone()
+            if not campaign:
+                conn.rollback()
+                return jsonify({"error": "Campaign not found."}), 404
+
+            if bool(campaign.get("is_active", True)):
+                conn.rollback()
+                return jsonify({
+                    "error": "Active campaigns cannot be permanently deleted. Archive the campaign first before attempting permanent deletion.",
+                    "code": "active_campaign_cannot_be_deleted",
+                    "campaign_id": campaign_id,
+                }), 409
+
+            if not confirm_title or confirm_title != campaign["title"]:
+                conn.rollback()
+                return jsonify({
+                    "error": "Confirmation failed. Type the exact campaign title to confirm permanent deletion.",
+                    "code": "title_confirmation_mismatch",
+                }), 400
+
+            counts = _count_protected_records_mysql(cur, campaign_id)
+            blocking_parts = []
+            if counts["donation_count"] > 0:
+                blocking_parts.append(f"{counts['donation_count']} donation(s)")
+            if counts["payment_count"] > 0:
+                blocking_parts.append(f"{counts['payment_count']} payment transaction(s)")
+            if counts["refund_count"] > 0:
+                blocking_parts.append(f"{counts['refund_count']} refund record(s)")
+            if counts["dispute_count"] > 0:
+                blocking_parts.append(f"{counts['dispute_count']} dispute record(s)")
+            if counts.get("verified_document_count", 0) > 0:
+                blocking_parts.append(f"{counts['verified_document_count']} verified supporting document finding(s)")
+            if counts["blockchain_count"] > 0:
+                blocking_parts.append(f"{counts['blockchain_count']} blockchain reference(s)")
+
+            if blocking_parts:
+                conn.rollback()
+                reasons_summary = ", ".join(blocking_parts)
+                return jsonify({
+                    "error": (
+                        f"Permanent deletion is blocked because required financial or legal records exist "
+                        f"({reasons_summary}). Use Anonymize Personal Data instead to remove personal identifiers "
+                        f"while preserving audit records."
+                    ),
+                    "code": "protected_records_exist",
+                    "campaign_id": campaign_id,
+                    "can_permanent_delete": False,
+                    "can_anonymize": campaign.get("anonymized_at") is None,
+                    "preserved_donations": counts["donation_count"],
+                    "preserved_payments": counts["payment_count"],
+                    "preserved_refunds": counts["refund_count"],
+                    "preserved_disputes": counts["dispute_count"],
+                    "preserved_documents": counts.get("document_count", 0),
+                    "preserved_verified_documents": counts.get("verified_document_count", 0),
+                    "preserved_blockchain_records": counts["blockchain_count"],
+                    "retained_scope": [
+                        "Donations",
+                        "Payment and refund transactions",
+                        "Dispute records",
+                        "Verified supporting documents",
+                        "Blockchain transaction references",
+                        "Audit logs",
+                    ],
+                }), 409
+
+            try:
+                cur.execute(
+                    "DELETE FROM fraud_risk_events WHERE entity_type='campaign' AND entity_id=%s AND event_type!='payment_dispute'",
+                    (campaign_id,),
+                )
+                events_deleted = int(getattr(cur, "rowcount", 0) or 0)
+            except Exception:
+                events_deleted = 0
+
+            details = json.dumps({
+                "previous_status": campaign.get("status"),
+                "archived_at": (
+                    campaign.get("archived_at").isoformat()
+                    if hasattr(campaign.get("archived_at"), "isoformat")
+                    else campaign.get("archived_at")
+                ),
+                "deleted_non_financial_events": events_deleted,
+            })
+            cur.execute(
+                """INSERT INTO audit_logs (actor_id, actor_role, action, entity_type, entity_id, details_json)
+                   VALUES (%s,%s,'CAMPAIGN_PERMANENTLY_DELETED','campaign',%s,%s)""",
+                (int(session["user_id"]), "admin", campaign_id, details),
+            )
+            cur.execute("DELETE FROM campaigns WHERE id=%s", (campaign_id,))
+        conn.commit()
+        v2_sync.sync_campaign_removed_in_v2(campaign_id, archived=False)
+        return jsonify({
+            "message": f"Archived campaign #{campaign_id} and eligible associated records were permanently deleted.",
+            "action": "deleted",
+            "campaign_id": campaign_id,
+            "deleted_records": {"campaigns": 1, "non_financial_events": events_deleted},
+            "retained_records": ["Audit logs"],
+        }), 200
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        current_app.logger.exception("Database error during permanent delete for campaign_id=%s", campaign_id)
+        return jsonify({"error": "Could not permanently delete campaign due to a database error."}), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@admin_bp.route("/campaigns/<int:campaign_id>/anonymize", methods=["POST"])
+@admin_required
+def anonymize_campaign(campaign_id):
+    """Safely anonymize personal campaign/creator details while retaining required financial/legal/blockchain records."""
+    _ensure_campaign_archive_schema()
+    _ensure_campaign_audit_schema()
+    pg.ensure_payment_schema()
+    fr.ensure_fraud_schema()
+    payload = request.get_json(silent=True) or {}
+    confirm_title = payload.get("confirm_title") if isinstance(payload.get("confirm_title"), str) else ""
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM campaigns WHERE id=%s FOR UPDATE", (campaign_id,))
+            campaign = cur.fetchone()
+            if not campaign:
+                conn.rollback()
+                return jsonify({"error": "Campaign not found."}), 404
+            if bool(campaign.get("is_active", True)):
+                conn.rollback()
+                return jsonify({
+                    "error": "Only archived campaigns can be anonymized.",
+                    "code": "active_campaign_cannot_be_anonymized",
+                }), 409
+            if campaign.get("anonymized_at") is not None:
+                conn.rollback()
+                return jsonify({
+                    "error": "Campaign personal data has already been anonymized.",
+                    "code": "already_anonymized",
+                }), 409
+            if not confirm_title or confirm_title != campaign["title"]:
+                conn.rollback()
+                return jsonify({
+                    "error": "Confirmation failed. Type the exact campaign title to confirm anonymization.",
+                    "code": "title_confirmation_mismatch",
+                }), 400
+
+            counts = _count_protected_records_mysql(cur, campaign_id)
+            anon_title = f"Archived Campaign #{campaign_id} (Anonymized)"
+            anon_desc = (
+                "Personal campaign narrative and creator identifiers removed under administrative retention policy. "
+                "Required financial, dispute, and blockchain records remain preserved."
+            )
+            now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+            cur.execute(
+                """UPDATE campaigns
+                   SET title=%s, description=%s, transparency_plan_json=NULL, anonymized_at=%s
+                   WHERE id=%s""",
+                (anon_title, anon_desc, now_dt, campaign_id),
+            )
+            details = json.dumps({
+                "preserved_donations": counts["donation_count"],
+                "preserved_payments": counts["payment_count"],
+                "preserved_refunds": counts["refund_count"],
+                "preserved_disputes": counts["dispute_count"],
+                "preserved_blockchain_records": counts["blockchain_count"],
+            })
+            cur.execute(
+                """INSERT INTO audit_logs (actor_id, actor_role, action, entity_type, entity_id, details_json)
+                   VALUES (%s,%s,'CAMPAIGN_ANONYMIZED','campaign',%s,%s)""",
+                (int(session["user_id"]), "admin", campaign_id, details),
+            )
+        conn.commit()
+        v2_sync.anonymize_campaign_in_v2(
+            campaign_id,
+            title=anon_title,
+            description=anon_desc,
+            anonymized_at=now_dt,
+        )
+        return jsonify({
+            "message": "Personal campaign and creator details were anonymized while preserving all required financial, dispute, and blockchain records.",
+            "action": "anonymized",
+            "campaign_id": campaign_id,
+            "anonymized_at": now_dt.isoformat(),
+            "preserved_donations": counts["donation_count"],
+            "preserved_payments": counts["payment_count"],
+            "preserved_refunds": counts["refund_count"],
+            "preserved_disputes": counts["dispute_count"],
+            "preserved_blockchain_records": counts["blockchain_count"],
+        }), 200
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        current_app.logger.exception("Database error during anonymization for campaign_id=%s", campaign_id)
+        return jsonify({"error": "Could not anonymize campaign due to a database error."}), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ── Stats / fraud monitoring ────────────────────────────────────────
@@ -119,7 +578,8 @@ def stats():
            FROM payment_transactions""",
         one=True,
     ) or {}
-    pending_campaigns = query_db("SELECT COUNT(*) AS cnt FROM campaigns WHERE status='pending'", one=True)
+    pending_campaigns = query_db("SELECT COUNT(*) AS cnt FROM campaigns WHERE status='pending' AND is_active=TRUE", one=True)
+    archived_campaigns_row = query_db("SELECT COUNT(*) AS cnt FROM campaigns WHERE is_active=FALSE", one=True)
     blocked_users = query_db(
         "SELECT COUNT(DISTINCT user_id) AS cnt FROM login_blocks WHERE unblocked_early=FALSE AND blocked_until > NOW()",
         one=True,
@@ -143,6 +603,7 @@ def stats():
         "pending_payments": int(pay_counts.get("pending_payments") or 0),
         "refunded_count": int(pay_counts.get("refunded_count") or 0),
         "pending_campaigns": pending_campaigns["cnt"] or 0,
+        "archived_campaigns": int((archived_campaigns_row or {}).get("cnt") or 0),
         "currently_blocked_users": blocked_users["cnt"] or 0,
         "unread_alerts": int((unread_alerts or {}).get("cnt") or 0),
         "pending_risk_events": int((pending_risk_events or {}).get("cnt") or 0),

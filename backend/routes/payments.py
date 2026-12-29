@@ -10,6 +10,7 @@
 # - Supports pending, paid, failed, cancelled, and refunded states idempotently.
 
 import json
+import math
 import time
 from datetime import datetime, timedelta
 from flask import Blueprint, request, session, jsonify
@@ -215,7 +216,10 @@ def create_payment_order():
         return jsonify({"error": "Valid campaign_id is required."}), 400
 
     try:
-        amount = round(float(data.get("amount")), 2)
+        raw_amount = float(data.get("amount"))
+        if not math.isfinite(raw_amount):
+            raise ValueError
+        amount = round(raw_amount, 2)
         if amount < 1 or amount > 10_000_000:
             raise ValueError
     except (TypeError, ValueError):
@@ -363,6 +367,9 @@ def finalize_verified_payment(
             if ptx["status"] == "refunded":
                 conn.rollback()
                 return 409, {"error": "This payment has already been refunded."}
+            if ptx["status"] == "cancelled":
+                conn.rollback()
+                return 409, {"error": "This payment order was cancelled and cannot be settled."}
 
             # Idempotent return if checkout callback AND webhook both arrive
             if ptx["status"] == "paid" and ptx.get("donation_id"):
@@ -573,12 +580,17 @@ def finalize_verified_payment(
     finally:
         conn.close()
 
-    result = blockchain.store_donation(
-        donation_id=donation_id, campaign_title=campaign_title,
-        amount=amount, anomaly_score=anomaly_score, is_suspicious=is_suspicious,
-    )
-    tx_hash = result.get("tx_hash") or ""
-    if tx_hash:
+    try:
+        result = blockchain.store_donation(
+            donation_id=donation_id, campaign_title=campaign_title,
+            amount=amount, anomaly_score=anomaly_score, is_suspicious=is_suspicious,
+        )
+    except Exception:
+        result = {"success": False, "tx_hash": None, "error": "Blockchain RPC unavailable"}
+
+    tx_hash = ""
+    if isinstance(result, dict) and result.get("success") and result.get("tx_hash"):
+        tx_hash = result["tx_hash"]
         query_db("UPDATE donations SET tx_hash=%s WHERE id=%s", (tx_hash, donation_id), commit=True)
 
     return 201, {
@@ -669,6 +681,14 @@ def verify_and_finalize_order(
     payment_method=None,
 ):
     """Verify HMAC-SHA256 provider signature + Razorpay payment state before crediting donation."""
+    if not pg.is_sandbox_mode() and (
+        str(order_id or "").startswith("sbx_") or str(payment_id or "").startswith("sbx_")
+    ):
+        return 400, {
+            "error": "Sandbox payment identifiers cannot be verified outside sandbox mode.",
+            "code": "sandbox_id_rejected_in_live_mode",
+            "verified": False,
+        }
     ok, err_msg, code = pg.verify_checkout_signature(order_id, payment_id, signature)
     if not ok:
         return code, {"error": err_msg, "verified": False}

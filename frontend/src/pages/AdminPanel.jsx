@@ -1,11 +1,49 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../api'
 import Alert from '../components/Alert'
+import {
+  AdminArchiveConfirmModal,
+  ArchiveCampaignButton,
+  PermanentDeleteOrAnonymizeModal,
+} from '../components/AdminCampaignArchiveModals'
+import {
+  anonymizeArchivedCampaign,
+  archiveAdminCampaign,
+  extractApiError,
+  listAdminArchivedCampaigns,
+  permanentDeleteArchivedCampaign,
+} from '../services/campaignService'
+import InvestigationWorkbench from '../components/InvestigationWorkbench'
+import CampaignDocumentUploader from '../components/wizard/CampaignDocumentUploader'
+import { EmptyState, ErrorState } from '../components/StateView'
+import { BlockchainTab, KeystrokeLogsTab, UsersTab } from '../components/admin/AdminLogsAndChainTabs'
+import { ConfirmModal } from '../components/ui/ConfirmModal'
+import { GlassCard } from '../components/ui/GlassCard'
+import { HashChip } from '../components/ui/HashChip'
+import { PaginationBar } from '../components/ui/PaginationBar'
+import { RiskGauge } from '../components/ui/RiskGauge'
+import { SkeletonCard, SkeletonTable } from '../components/ui/Skeleton'
+import { StatMetricCard } from '../components/ui/StatMetricCard'
+import { useToast } from '../components/ui/ToastProvider'
 import { formatInr, formatCampaignAmount, formatDonationAmount } from '../utils/currency'
 
-const TABS = ['Overview', 'Pending Campaigns', 'All Campaigns', 'Donations', 'Payments', 'Risk Queue', 'Alerts', 'Users & Blocks', 'Keystroke / PoW Logs', 'Blockchain Panel']
+const TABS = [
+  'Overview',
+  'Pending Campaigns',
+  'All Campaigns',
+  'Archived Campaigns',
+  'Donations',
+  'Payments',
+  'Risk Queue',
+  'Alerts',
+  'Users & Blocks',
+  'Keystroke / PoW Logs',
+  'Blockchain Panel',
+  'AI Investigation',
+]
 const ETHERSCAN_BASE = 'https://sepolia.etherscan.io/tx/'
+const PAGE_SIZE = 8
 
 const REASON_LABELS = {
   UNUSUAL_DONATION_AMOUNT: 'Unusual Amount',
@@ -19,46 +57,105 @@ const REASON_LABELS = {
 }
 
 export default function AdminPanel() {
+  const { showToast } = useToast()
   const [tab, setTab] = useState('Overview')
   const [stats, setStats] = useState(null)
+  const [loadingStats, setLoadingStats] = useState(true)
   const [statsErr, setStatsErr] = useState('')
 
-  const loadStats = () => {
+  const loadStats = useCallback(() => {
+    setLoadingStats(true)
     api.get('/api/admin/stats')
       .then(({ data }) => {
         setStats(data)
         setStatsErr('')
       })
       .catch((err) => setStatsErr(err.response?.data?.error || 'Could not load admin statistics.'))
-  }
-  useEffect(() => { loadStats() }, [])
+      .finally(() => setLoadingStats(false))
+  }, [])
+
+  useEffect(() => { loadStats() }, [loadStats])
 
   return (
     <div className="container page-pad">
       <div className="section-head">
         <div>
+          <div className="mb-16" style={{ marginBottom: 8 }}>
+            <span className="badge badge-violet">Admin Command Center · Human-in-the-Loop</span>
+          </div>
           <h2>⚡ Admin Panel</h2>
-          <p>Campaign approval, fraud monitoring, users, and blockchain verification — all in one place.</p>
+          <p>Campaign approvals, risk triage with reason codes, INR payment oversight, user blocks, and Sepolia verification.</p>
         </div>
+        <Link to="/admin/investigations" className="btn btn-primary btn-sm">🛡 AI Investigation Workspace →</Link>
       </div>
 
-      {statsErr && <Alert type="danger">{statsErr}</Alert>}
+      {statsErr && <ErrorState message={statsErr} onRetry={loadStats} />}
 
-      {stats && (
-        <div className="stat-strip mb-24">
-          <div className="stat-cell"><div className="stat-num">{stats.total_donations}</div><div className="stat-label">Total transactions</div></div>
-          <div className="stat-cell"><div className="stat-num">{stats.suspicious_count}</div><div className="stat-label">ML flagged</div></div>
-          <div className="stat-cell"><div className="stat-num">{formatInr(stats.total_amount)}</div><div className="stat-label">Total volume</div></div>
-          <div className="stat-cell"><div className="stat-num">{stats.blockchain_count}</div><div className="stat-label">On blockchain</div></div>
-          <div className="stat-cell"><div className="stat-num">{stats.pending_campaigns}</div><div className="stat-label">Pending campaigns</div></div>
-          <div className="stat-cell"><div className="stat-num">{stats.currently_blocked_users}</div><div className="stat-label">Blocked logins</div></div>
+      {loadingStats && !stats ? (
+        <div className="grid-3 mb-24">
+          <SkeletonCard lines={1} />
+          <SkeletonCard lines={1} />
+          <SkeletonCard lines={1} />
+        </div>
+      ) : stats && (
+        <div className="grid-3 mb-24">
+          <StatMetricCard
+            label="Total Transactions"
+            value={stats.total_donations}
+            numericTarget={stats.total_donations}
+            helper={`Avg: ${formatInr(stats.avg_amount, 2)}`}
+            tone="cyan"
+            icon="◈"
+          />
+          <StatMetricCard
+            label="ML Flagged Signals"
+            value={stats.suspicious_count}
+            numericTarget={stats.suspicious_count}
+            delta={stats.pending_risk_events > 0 ? `${stats.pending_risk_events} pending review` : 'Triage clean'}
+            tone={stats.suspicious_count > 0 ? 'pending' : 'verified'}
+            icon="⚠"
+          />
+          <StatMetricCard
+            label="Total Volume (INR)"
+            value={formatInr(stats.total_amount)}
+            numericTarget={Number(stats.total_amount || 0)}
+            formatValue={(n) => formatInr(n, 0)}
+            helper="Verified & converted INR"
+            tone="violet"
+            icon="₹"
+          />
+          <StatMetricCard
+            label="On Blockchain"
+            value={stats.blockchain_count}
+            numericTarget={stats.blockchain_count}
+            helper="Anchored to Sepolia ledger"
+            tone="verified"
+            icon="⛓"
+          />
+          <StatMetricCard
+            label="Pending Campaigns"
+            value={stats.pending_campaigns}
+            numericTarget={stats.pending_campaigns}
+            delta={stats.pending_campaigns > 0 ? 'Needs review' : 'Queue clear'}
+            tone={stats.pending_campaigns > 0 ? 'pending' : 'neutral'}
+            icon="◷"
+          />
+          <StatMetricCard
+            label="Blocked Logins"
+            value={stats.currently_blocked_users}
+            numericTarget={stats.currently_blocked_users}
+            helper="Active 6-hour lockouts"
+            tone={stats.currently_blocked_users > 0 ? 'danger' : 'verified'}
+            icon="⛨"
+          />
         </div>
       )}
 
-      <div className="tabs">
+      <div className="tabs" role="tablist" aria-label="Admin sections">
         {TABS.map((t) => (
-          <div key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
+          <div key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
             {t}
+            {t === 'Archived Campaigns' && stats?.archived_campaigns > 0 ? ` (${stats.archived_campaigns})` : ''}
             {t === 'Payments' && stats?.pending_payments > 0 ? ` (${stats.pending_payments})` : ''}
             {t === 'Alerts' && stats?.unread_alerts > 0 ? ` (${stats.unread_alerts})` : ''}
             {t === 'Risk Queue' && stats?.pending_risk_events > 0 ? ` (${stats.pending_risk_events})` : ''}
@@ -67,69 +164,113 @@ export default function AdminPanel() {
       </div>
 
       {tab === 'Overview' && stats && <OverviewTab stats={stats} />}
-      {tab === 'Pending Campaigns' && <CampaignsReviewTab statusFilter="pending" onChange={loadStats} />}
-      {tab === 'All Campaigns' && <AllCampaignsTab onChange={loadStats} />}
-      {tab === 'Donations' && <DonationsTab onChange={loadStats} />}
-      {tab === 'Payments' && <PaymentsTab onChange={loadStats} />}
-      {tab === 'Risk Queue' && <RiskQueueTab onChange={loadStats} />}
-      {tab === 'Alerts' && <AlertsTab onChange={loadStats} />}
-      {tab === 'Users & Blocks' && <UsersTab onChange={loadStats} />}
+      {tab === 'Pending Campaigns' && <CampaignsReviewTab statusFilter="pending" onChange={loadStats} showToast={showToast} />}
+      {tab === 'All Campaigns' && <AllCampaignsTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Archived Campaigns' && <ArchivedCampaignsTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Donations' && <DonationsTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Payments' && <PaymentsTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Risk Queue' && <RiskQueueTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Alerts' && <AlertsTab onChange={loadStats} showToast={showToast} />}
+      {tab === 'Users & Blocks' && <UsersTab onChange={loadStats} showToast={showToast} />}
       {tab === 'Keystroke / PoW Logs' && <KeystrokeLogsTab />}
       {tab === 'Blockchain Panel' && <BlockchainTab />}
+      {tab === 'AI Investigation' && <InvestigationWorkbench />}
     </div>
   )
 }
 
 function OverviewTab({ stats }) {
-  const fraudRate = stats.total_donations > 0 ? ((stats.suspicious_count / stats.total_donations) * 100).toFixed(1) : 0
-  const chainRate = stats.total_donations > 0 ? ((stats.blockchain_count / stats.total_donations) * 100).toFixed(1) : 0
+  const total = Number(stats.total_donations || 0)
+  const fraudRatio = total > 0 ? Number(stats.suspicious_count || 0) / total : 0
+  const fraudPct = (fraudRatio * 100).toFixed(1)
+  const chainPct = total > 0 ? ((Number(stats.blockchain_count || 0) / total) * 100).toFixed(1) : '0.0'
+  const gaugeLevel = fraudRatio >= 0.35 ? 'High' : fraudRatio >= 0.15 ? 'Medium' : 'Low'
+
   return (
     <div className="grid-2">
-      <div className="card card-pad">
-        <h3 style={{ fontSize: 16 }}>Fraud Detection Rate</h3>
-        <div className="progress mt-16" style={{ height: 10 }}>
-          <div className="progress-fill" style={{ width: `${fraudRate}%`, background: 'linear-gradient(90deg,#E2A63B,#c23b3d)' }} />
-        </div>
-        <p className="text-sm text-dim mt-8">{fraudRate}% of transactions flagged suspicious by the ML anomaly detector.</p>
-        <p className="text-sm text-dim mt-16">Average donation: <strong className="mono">{formatInr(stats.avg_amount, 2)}</strong></p>
+      <div className="flex-col gap-16">
+        <RiskGauge
+          score={fraudRatio}
+          riskLevel={gaugeLevel}
+          label="Flagged Transaction Share"
+          note={`${fraudPct}% of transactions triggered screening flags for human review — never treated as automatic proof of fraud.`}
+        />
+        <GlassCard title="Transaction Benchmarks">
+          <div className="flex-between">
+            <span className="text-sm text-dim">Average Donation (INR)</span>
+            <strong className="mono" style={{ color: 'var(--cyan-2)', fontSize: 17 }}>{formatInr(stats.avg_amount, 2)}</strong>
+          </div>
+          <div className="flex-between mt-16">
+            <span className="text-sm text-dim">Unread Security Alerts</span>
+            <span className={`badge ${stats.unread_alerts > 0 ? 'badge-pending' : 'badge-verified'}`}>{stats.unread_alerts || 0}</span>
+          </div>
+        </GlassCard>
       </div>
 
-      <div className="card card-pad">
-        <h3 style={{ fontSize: 16 }}>ML Model & Ledger Health</h3>
-        <p className="text-sm text-dim mt-16">
-          Detector mode:{' '}
+      <GlassCard
+        title="ML Model & Sepolia Ledger Health"
+        badge={
           <span className={`badge ${stats.ml?.model_loaded ? 'badge-verified' : 'badge-pending'}`}>
             {stats.ml?.mode || 'Unknown'}
           </span>
-        </p>
+        }
+      >
         {stats.ml?.n_estimators && (
-          <p className="text-sm text-dim mt-8">
+          <p className="text-sm text-dim" style={{ marginTop: 0 }}>
             Estimators: <span className="mono">{stats.ml.n_estimators}</span> · Contamination:{' '}
             <span className="mono">{stats.ml.contamination}</span>
           </p>
         )}
         <div className="progress mt-16" style={{ height: 10 }}>
-          <div className="progress-fill" style={{ width: `${chainRate}%` }} />
+          <div className="progress-fill" style={{ width: `${chainPct}%` }} />
         </div>
-        <p className="text-sm text-dim mt-8">{chainRate}% of donations recorded on Ethereum Sepolia.</p>
-      </div>
+        <p className="text-sm text-dim mt-8">{chainPct}% of donations anchored to Ethereum Sepolia ledger.</p>
+        <p className="text-sm text-faint mt-16" style={{ marginBottom: 0 }}>
+          For network graph analysis, PDF OCR, citation-verified RAG, and LangGraph workflows, launch the{' '}
+          <Link to="/admin/investigations" style={{ color: 'var(--cyan-2)', textDecoration: 'underline' }}>AI Investigation Workspace</Link>.
+        </p>
+      </GlassCard>
     </div>
   )
 }
 
-function CampaignsReviewTab({ statusFilter, onChange }) {
+function CampaignsReviewTab({ statusFilter, onChange, showToast }) {
   const [rows, setRows] = useState(null)
   const [rejectingId, setRejectingId] = useState(null)
   const [reason, setReason] = useState('')
+  const [archiveTarget, setArchiveTarget] = useState(null)
+  const [archiveBusy, setArchiveBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
-  const load = () => {
+  const load = useCallback(() => {
     api.get(`/api/admin/campaigns?status=${statusFilter}`)
-      .then(({ data }) => { setRows(data); setErr('') })
+      .then(({ data }) => { setRows(data || []); setErr('') })
       .catch((error) => setErr(error.response?.data?.error || 'Could not load pending campaigns.'))
+  }, [statusFilter])
+  useEffect(() => { load() }, [load])
+
+  const confirmArchive = async () => {
+    if (!archiveTarget || archiveBusy) return
+    setArchiveBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await archiveAdminCampaign(archiveTarget.id)
+      const text = res.message || 'Campaign archived.'
+      setRows((prev) => (prev ? prev.filter((x) => x.id !== archiveTarget.id) : prev))
+      setArchiveTarget(null)
+      setMsg(text)
+      showToast?.({ type: 'success', title: 'Campaign archived', message: text })
+      onChange?.()
+    } catch (error) {
+      const text = extractApiError(error, 'Could not archive campaign.')
+      setErr(text)
+      showToast?.({ type: 'danger', title: 'Archive failed', message: text })
+    } finally {
+      setArchiveBusy(false)
+    }
   }
-  useEffect(() => { load() }, [])
 
   const act = async (id, action, payload = {}) => {
     setErr('')
@@ -137,6 +278,7 @@ function CampaignsReviewTab({ statusFilter, onChange }) {
     try {
       const { data } = await api.post(`/api/admin/campaigns/${id}/${action}`, payload)
       setMsg(data.message)
+      showToast?.({ type: action === 'approve' ? 'success' : 'warning', title: `Campaign ${action}ed`, message: data.message })
       setRejectingId(null)
       setReason('')
       load()
@@ -146,19 +288,23 @@ function CampaignsReviewTab({ statusFilter, onChange }) {
     }
   }
 
-  if (rows && rows.length === 0) return <div className="empty-state card"><div className="icon">✅</div><p>No pending campaigns. All caught up.</p></div>
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={3} columns={5} />
+  const activePending = rows.filter((c) => c.is_active !== false && c.is_active !== 0)
+  if (activePending.length === 0) return <EmptyState icon="✅" title="All caught up" message="No pending campaigns waiting for review." />
+
   return (
     <div className="flex-col gap-16">
       {msg && <Alert type="success">{msg}</Alert>}
       {err && <Alert type="danger">{err}</Alert>}
-      <div className="card table-scroll">
+      <div className="glass-card table-scroll">
         <table className="data-table">
           <thead><tr><th>Campaign</th><th>Creator</th><th>Goal</th><th>Submitted</th><th>Actions</th></tr></thead>
           <tbody>
-            {rows?.map((c) => (
+            {activePending.map((c) => (
               <tr key={c.id}>
                 <td style={{ maxWidth: 360 }}>
-                  <div style={{ fontWeight: 600 }}>{c.title}</div>
+                  <div style={{ fontWeight: 600, color: 'var(--ink)' }}>{c.title}</div>
                   <div className="text-sm text-dim mt-8" style={{ whiteSpace: 'pre-line' }}>{c.description}</div>
                 </td>
                 <td>{c.creator_name}</td>
@@ -167,21 +313,30 @@ function CampaignsReviewTab({ statusFilter, onChange }) {
                 <td>
                   <div className="flex gap-8" style={{ flexWrap: 'wrap' }}>
                     <Link to={`/campaigns/${c.id}`} className="btn btn-outline btn-sm">Preview</Link>
-                    <button className="btn btn-verified btn-sm" onClick={() => act(c.id, 'approve')}>Approve</button>
+                    <button type="button" className="btn btn-verified btn-sm" onClick={() => act(c.id, 'approve')}>Approve</button>
                     {rejectingId === c.id ? (
                       <div className="flex gap-8" style={{ alignItems: 'center' }}>
                         <input
-                          style={{ width: 160, padding: '5px 8px', fontSize: 12.5, border: '1px solid var(--line)', borderRadius: 6 }}
+                          style={{ width: 160, padding: '5px 8px', fontSize: 12.5, border: '1px solid var(--line-strong)', borderRadius: 6, background: 'var(--surface-2)', color: 'var(--ink)' }}
                           value={reason}
                           onChange={(e) => setReason(e.target.value)}
                           placeholder="Reason (optional)"
                         />
-                        <button className="btn btn-danger btn-sm" onClick={() => act(c.id, 'reject', { reason })}>Confirm</button>
-                        <button className="btn btn-outline btn-sm" onClick={() => { setRejectingId(null); setReason('') }}>Cancel</button>
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => act(c.id, 'reject', { reason })}>Confirm</button>
+                        <button type="button" className="btn btn-outline btn-sm" onClick={() => { setRejectingId(null); setReason('') }}>Cancel</button>
                       </div>
                     ) : (
-                      <button className="btn btn-danger btn-sm" onClick={() => setRejectingId(c.id)}>Reject</button>
+                      <button type="button" className="btn btn-danger btn-sm" onClick={() => setRejectingId(c.id)}>Reject</button>
                     )}
+                    <ArchiveCampaignButton
+                      campaign={c}
+                      disabled={archiveBusy && archiveTarget?.id === c.id}
+                      onArchive={(target) => {
+                        setMsg('')
+                        setErr('')
+                        setArchiveTarget(target)
+                      }}
+                    />
                   </div>
                 </td>
               </tr>
@@ -189,73 +344,345 @@ function CampaignsReviewTab({ statusFilter, onChange }) {
           </tbody>
         </table>
       </div>
+      <AdminArchiveConfirmModal
+        campaign={archiveTarget}
+        busy={archiveBusy}
+        onConfirm={() => void confirmArchive()}
+        onCancel={() => {
+          if (!archiveBusy) setArchiveTarget(null)
+        }}
+      />
     </div>
   )
 }
 
-function AllCampaignsTab({ onChange }) {
+function AllCampaignsTab({ onChange, showToast }) {
   const [rows, setRows] = useState(null)
-  const [err, setErr] = useState('')
-  const load = () => api.get('/api/admin/campaigns')
-    .then(({ data }) => { setRows(data); setErr('') })
-    .catch((e) => setErr(e.response?.data?.error || 'Could not load campaigns.'))
-  useEffect(() => { load() }, [])
-
-  const toggleActive = async (id) => {
-    try {
-      await api.post(`/api/admin/campaigns/${id}/toggle-active`)
-      load()
-      onChange?.()
-    } catch (e) {
-      setErr(e.response?.data?.error || 'Could not toggle campaign.')
-    }
-  }
-
-  const badgeMap = { pending: 'badge-pending', approved: 'badge-verified', rejected: 'badge-danger' }
-
-  return (
-    <div className="flex-col gap-16">
-      {err && <Alert type="danger">{err}</Alert>}
-      <div className="card table-scroll">
-        <table className="data-table">
-          <thead><tr><th>Title</th><th>Creator</th><th>Goal</th><th>Raised</th><th>Status</th><th>Active</th><th>Actions</th></tr></thead>
-          <tbody>
-            {rows?.map((c) => (
-              <tr key={c.id}>
-                <td>{c.title}</td>
-                <td>{c.creator_name}</td>
-                <td className="mono">{formatCampaignAmount(c, 'goal')}</td>
-                <td className="mono">{formatCampaignAmount(c, 'current')}</td>
-                <td><span className={`badge ${badgeMap[c.status]}`}>{c.status}</span></td>
-                <td>{c.is_active ? <span className="badge badge-verified">Active</span> : <span className="badge badge-neutral">Inactive</span>}</td>
-                <td>
-                  <div className="flex gap-8">
-                    <Link to={`/campaigns/${c.id}`} className="btn btn-outline btn-sm">View</Link>
-                    <button className="btn btn-outline btn-sm" onClick={() => toggleActive(c.id)}>Toggle</button>
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  )
-}
-
-function DonationsTab({ onChange }) {
-  const [showSuspicious, setShowSuspicious] = useState(false)
-  const [rows, setRows] = useState(null)
+  const [page, setPage] = useState(1)
+  const [archiveTarget, setArchiveTarget] = useState(null)
+  const [archiveBusy, setArchiveBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
-  const load = () => {
-    api.get(`/api/admin/donations${showSuspicious ? '?suspicious=true' : ''}`)
-      .then(({ data }) => { setRows(data); setErr('') })
-      .catch((e) => setErr(e.response?.data?.error || 'Could not load donations.'))
+  const load = useCallback(() => {
+    api.get('/api/admin/campaigns')
+      .then(({ data }) => { setRows(data || []); setErr('') })
+      .catch((e) => setErr(e.response?.data?.error || 'Could not load campaigns.'))
+  }, [])
+  useEffect(() => { load() }, [load])
+
+  const confirmArchive = async () => {
+    if (!archiveTarget || archiveBusy) return
+    setArchiveBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await archiveAdminCampaign(archiveTarget.id)
+      const text = res.message || 'Campaign archived.'
+      setRows((prev) => (prev ? prev.filter((x) => x.id !== archiveTarget.id) : prev))
+      setArchiveTarget(null)
+      setMsg(text)
+      showToast?.({ type: 'success', title: 'Campaign archived', message: text })
+      onChange?.()
+    } catch (e) {
+      const text = extractApiError(e, 'Could not archive campaign.')
+      setErr(text)
+      showToast?.({ type: 'danger', title: 'Archive failed', message: text })
+    } finally {
+      setArchiveBusy(false)
+    }
   }
 
-  useEffect(() => { load() }, [showSuspicious])
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={4} columns={7} />
+
+  const badgeMap = { pending: 'badge-pending', approved: 'badge-verified', rejected: 'badge-danger' }
+  const activeRows = rows.filter((c) => c.is_active !== false && c.is_active !== 0)
+  const visible = activeRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
+  return (
+    <div className="flex-col gap-16">
+      {msg && <Alert type="success">{msg}</Alert>}
+      {err && <Alert type="danger">{err}</Alert>}
+      <div className="glass-card table-scroll">
+        <table className="data-table">
+          <thead><tr><th>Title</th><th>Creator</th><th>Goal</th><th>Raised</th><th>Status</th><th>Active</th><th>Actions</th></tr></thead>
+          <tbody>
+            {visible.map((c) => (
+              <tr key={c.id}>
+                <td style={{ fontWeight: 600, color: 'var(--ink)' }}>{c.title}</td>
+                <td>{c.creator_name}</td>
+                <td className="mono">{formatCampaignAmount(c, 'goal')}</td>
+                <td className="mono" style={{ color: 'var(--cyan-2)' }}>{formatCampaignAmount(c, 'current')}</td>
+                <td><span className={`badge ${badgeMap[c.status]}`}>{c.status}</span></td>
+                <td><span className="badge badge-verified">Active</span></td>
+                <td>
+                  <div className="flex gap-8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                    <Link to={`/campaigns/${c.id}`} className="btn btn-outline btn-sm">View</Link>
+                    <ArchiveCampaignButton
+                      campaign={c}
+                      disabled={archiveBusy && archiveTarget?.id === c.id}
+                      onArchive={(target) => {
+                        setMsg('')
+                        setErr('')
+                        setArchiveTarget(target)
+                      }}
+                    />
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {visible.length === 0 && (
+              <tr>
+                <td colSpan={7} className="text-center text-faint" style={{ padding: 24 }}>
+                  No active campaigns. Archived campaigns can be reviewed in the Archived Campaigns tab.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <PaginationBar page={page} pageSize={PAGE_SIZE} totalItems={activeRows.length} onPageChange={setPage} />
+      <AdminArchiveConfirmModal
+        campaign={archiveTarget}
+        busy={archiveBusy}
+        onConfirm={() => void confirmArchive()}
+        onCancel={() => {
+          if (!archiveBusy) setArchiveTarget(null)
+        }}
+      />
+    </div>
+  )
+}
+
+function ArchivedCampaignsTab({ onChange, showToast }) {
+  const [rows, setRows] = useState(null)
+  const [page, setPage] = useState(1)
+  const [docsCampaign, setDocsCampaign] = useState(null)
+  const [modalTarget, setModalTarget] = useState(null)
+  const [modalMode, setModalMode] = useState('permanent-delete')
+  const [modalBusy, setModalBusy] = useState(false)
+  const [blockedNotice, setBlockedNotice] = useState(null)
+  const [fallbackAnonymize, setFallbackAnonymize] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const load = useCallback(() => {
+    listAdminArchivedCampaigns()
+      .then((data) => { setRows(data || []); setErr('') })
+      .catch((e) => setErr(extractApiError(e, 'Could not load archived campaigns.')))
+  }, [])
+  useEffect(() => { load() }, [load])
+
+  const openModal = (campaign, mode) => {
+    setErr('')
+    setMsg('')
+    setBlockedNotice(null)
+    setFallbackAnonymize(false)
+    setModalMode(mode)
+    setModalTarget(campaign)
+  }
+
+  const handleConfirmPermanentDelete = async (confirmTitle) => {
+    if (!modalTarget || modalBusy) return
+    setModalBusy(true)
+    setErr('')
+    try {
+      const res = await permanentDeleteArchivedCampaign(modalTarget.id, confirmTitle)
+      const text = res.message || `Archived campaign #${modalTarget.id} was permanently deleted.`
+      if (docsCampaign?.id === modalTarget.id) setDocsCampaign(null)
+      setModalTarget(null)
+      setBlockedNotice(null)
+      setFallbackAnonymize(false)
+      setMsg(text)
+      showToast?.({ type: 'success', title: 'Permanently deleted', message: text })
+      load()
+      onChange?.()
+    } catch (e) {
+      const payload = e?.response?.data || {}
+      const text = extractApiError(e, 'Could not permanently delete archived campaign.')
+      if (e?.response?.status === 409 && payload.can_anonymize) {
+        setBlockedNotice(text)
+        setFallbackAnonymize(true)
+        setModalMode('anonymize')
+      } else {
+        setBlockedNotice(text)
+        setErr(text)
+      }
+      showToast?.({ type: 'danger', title: 'Deletion blocked', message: text })
+    } finally {
+      setModalBusy(false)
+    }
+  }
+
+  const handleConfirmAnonymize = async (confirmTitle) => {
+    if (!modalTarget || modalBusy) return
+    setModalBusy(true)
+    setErr('')
+    try {
+      const res = await anonymizeArchivedCampaign(modalTarget.id, confirmTitle)
+      const text = res.message || 'Personal details anonymized while retaining protected records.'
+      setModalTarget(null)
+      setBlockedNotice(null)
+      setFallbackAnonymize(false)
+      setMsg(text)
+      showToast?.({ type: 'success', title: 'Campaign anonymized', message: text })
+      load()
+      onChange?.()
+    } catch (e) {
+      const text = extractApiError(e, 'Could not anonymize archived campaign.')
+      setErr(text)
+      showToast?.({ type: 'danger', title: 'Anonymization failed', message: text })
+    } finally {
+      setModalBusy(false)
+    }
+  }
+
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={3} columns={6} />
+  if (rows.length === 0) {
+    return (
+      <EmptyState
+        icon="📦"
+        title="No archived campaigns"
+        message="Archived campaigns appear here with full financial, document, and blockchain history intact."
+      />
+    )
+  }
+
+  const badgeMap = { pending: 'badge-pending', approved: 'badge-verified', rejected: 'badge-danger' }
+  const visible = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
+  return (
+    <div className="flex-col gap-16">
+      {msg && <Alert type="success">{msg}</Alert>}
+      {err && <Alert type="danger">{err}</Alert>}
+      <div className="glass-card table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Campaign Title</th>
+              <th>Creator</th>
+              <th>Archived Date</th>
+              <th>Status &amp; Retained Records</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((c) => {
+              const totalDonations = Number(c.total_donation_count ?? c.donation_count ?? 0)
+              const paymentCount = Number(c.payment_count ?? 0)
+              const refundCount = Number(c.refund_count ?? 0)
+              const disputeCount = Number(c.dispute_count ?? 0)
+              const docCount = Number(c.document_count ?? 0)
+              const chainCount = Number(c.blockchain_count ?? 0)
+              const isAnonymized = Boolean(c.anonymized_at || c.is_anonymized)
+              const archivedDate = c.archived_at
+                ? new Date(c.archived_at).toLocaleString()
+                : (c.updated_at
+                  ? new Date(c.updated_at).toLocaleString()
+                  : (c.created_at ? new Date(c.created_at).toLocaleString() : 'Archived'))
+
+              return (
+                <tr key={c.id}>
+                  <td className="mono">#{c.id}</td>
+                  <td style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                    <div>{c.title}</div>
+                    {isAnonymized && <span className="badge badge-neutral mt-8">Anonymized</span>}
+                  </td>
+                  <td>{c.creator_name || 'Creator anonymized'}</td>
+                  <td className="text-sm text-dim">{archivedDate}</td>
+                  <td>
+                    <div className="flex-col gap-8">
+                      <div>
+                        <span className="badge badge-neutral">Archived</span>
+                        <span className={`badge ${badgeMap[c.status] || 'badge-neutral'}`} style={{ marginLeft: 6 }}>{c.status}</span>
+                      </div>
+                      <div className="text-sm text-dim mono">
+                        {totalDonations} don · {paymentCount} pay · {refundCount} ref · {disputeCount} disp · {docCount} docs · {chainCount} chain
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    <div className="flex gap-8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
+                      <Link to={`/campaigns/${c.id}`} className="btn btn-outline btn-sm">View</Link>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        aria-label={`Supporting documents for ${c.title}`}
+                        onClick={() => setDocsCampaign((prev) => (prev?.id === c.id ? null : c))}
+                      >
+                        Docs
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        aria-label={`Delete permanently ${c.title}`}
+                        onClick={() => openModal(c, 'permanent-delete')}
+                      >
+                        Delete Permanently
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      <PaginationBar page={page} pageSize={PAGE_SIZE} totalItems={rows.length} onPageChange={setPage} />
+      {docsCampaign && (
+        <div className="flex-col gap-8">
+          <div className="flex-between">
+            <strong className="text-sm">Supporting Documents for Archived Campaign #{docsCampaign.id}</strong>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDocsCampaign(null)}>
+              Close Docs Panel
+            </button>
+          </div>
+          <CampaignDocumentUploader
+            campaignId={docsCampaign.id}
+            campaignTitle={docsCampaign.title}
+            isAdmin
+          />
+        </div>
+      )}
+      <PermanentDeleteOrAnonymizeModal
+        campaign={modalTarget}
+        mode={modalMode}
+        busy={modalBusy}
+        blockedNotice={blockedNotice}
+        canFallbackAnonymize={fallbackAnonymize}
+        onConfirmPermanentDelete={(title) => void handleConfirmPermanentDelete(title)}
+        onConfirmAnonymize={(title) => void handleConfirmAnonymize(title)}
+        onClose={() => {
+          if (!modalBusy) {
+            setModalTarget(null)
+            setBlockedNotice(null)
+            setFallbackAnonymize(false)
+          }
+        }}
+      />
+    </div>
+  )
+}
+
+function DonationsTab({ onChange, showToast }) {
+  const [showSuspicious, setShowSuspicious] = useState(false)
+  const [rows, setRows] = useState(null)
+  const [page, setPage] = useState(1)
+  const [refundTarget, setRefundTarget] = useState(null)
+  const [refundBusy, setRefundBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const load = useCallback(() => {
+    api.get(`/api/admin/donations${showSuspicious ? '?suspicious=true' : ''}`)
+      .then(({ data }) => { setRows(data || []); setErr('') })
+      .catch((e) => setErr(e.response?.data?.error || 'Could not load donations.'))
+  }, [showSuspicious])
+
+  useEffect(() => { setPage(1); load() }, [load])
 
   const review = async (id, action) => {
     setMsg('')
@@ -263,6 +690,7 @@ function DonationsTab({ onChange }) {
     try {
       const { data } = await api.post(`/api/admin/donations/${id}/review`, { action })
       setMsg(data.message)
+      showToast?.({ type: 'success', title: 'Review updated', message: data.message })
       load()
       onChange?.()
     } catch (e) {
@@ -270,121 +698,160 @@ function DonationsTab({ onChange }) {
     }
   }
 
-  const refundDonation = async (id) => {
+  const confirmRefundDonation = async () => {
+    if (!refundTarget) return
+    setRefundBusy(true)
     setMsg('')
     setErr('')
     try {
-      await api.post(`/api/admin/donations/${id}/refund`, { reason: 'Refunded by administrator' })
-      setMsg(`Donation #${id} refunded and deducted from campaign balance.`)
+      await api.post(`/api/admin/donations/${refundTarget.id}/refund`, { reason: 'Refunded by administrator' })
+      const text = `Donation #${refundTarget.id} refunded and deducted from campaign balance.`
+      setMsg(text)
+      showToast?.({ type: 'warning', title: 'Donation refunded', message: text })
+      setRefundTarget(null)
       load()
       onChange?.()
     } catch (e) {
       setErr(e.response?.data?.error || 'Could not refund donation.')
+      setRefundTarget(null)
+    } finally {
+      setRefundBusy(false)
     }
   }
 
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={4} columns={8} />
+
+  const visible = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
   return (
-    <div>
+    <div className="flex-col gap-16">
       {msg && <Alert type="success">{msg}</Alert>}
       {err && <Alert type="danger">{err}</Alert>}
-      <div className="flex gap-8 mb-16">
-        <button className={`btn btn-sm ${!showSuspicious ? 'btn-primary' : 'btn-outline'}`} onClick={() => setShowSuspicious(false)}>All Donations</button>
-        <button className={`btn btn-sm ${showSuspicious ? 'btn-primary' : 'btn-outline'}`} onClick={() => setShowSuspicious(true)}>ML-Flagged Only</button>
+      <div className="flex gap-8">
+        <button type="button" className={`btn btn-sm ${!showSuspicious ? 'btn-primary' : 'btn-outline'}`} onClick={() => setShowSuspicious(false)}>All Donations</button>
+        <button type="button" className={`btn btn-sm ${showSuspicious ? 'btn-primary' : 'btn-outline'}`} onClick={() => setShowSuspicious(true)}>ML-Flagged Only</button>
       </div>
-      <div className="card table-scroll">
+      <div className="glass-card table-scroll">
         <table className="data-table">
           <thead><tr><th>Donor</th><th>Campaign</th><th>Amount</th><th>Method</th><th>Payment</th><th>ML Score</th><th>Risk Level</th><th>Reason Codes</th><th>Status</th><th>Date</th><th>Chain</th><th>Review</th></tr></thead>
           <tbody>
-            {rows?.map((d) => {
+            {visible.map((d) => {
               const risk = d.risk_level || (d.is_suspicious ? 'Medium' : 'Low')
               const riskCls = risk === 'High' ? 'badge-danger' : risk === 'Medium' ? 'badge-pending' : 'badge-verified'
               const reasons = d.reason_codes || []
               const pStatus = d.payment_status || 'paid'
               return (
-              <tr key={d.id}>
-                <td>{d.donor_name}</td>
-                <td>{d.campaign_title}</td>
-                <td className="mono">{formatDonationAmount(d, null)}</td>
-                <td className="text-sm">{String(d.payment_method || 'legacy').toUpperCase()}</td>
-                <td>
-                  {pStatus === 'refunded'
-                    ? <span className="badge badge-neutral">Refunded</span>
-                    : <span className="badge badge-verified">Paid</span>}
-                </td>
-                <td className="mono text-sm">{d.anomaly_score?.toFixed?.(3) ?? '—'}</td>
-                <td><span className={`badge ${riskCls}`}>{risk}</span></td>
-                <td>
-                  {reasons.length > 0 ? (
-                    <div className="flex gap-8" style={{ flexWrap: 'wrap' }}>
-                      {reasons.map((c) => (
-                        <span key={c} className="badge badge-neutral">{REASON_LABELS[c] || c}</span>
-                      ))}
+                <tr key={d.id}>
+                  <td>{d.donor_name}</td>
+                  <td>{d.campaign_title}</td>
+                  <td className="mono">{formatDonationAmount(d, null)}</td>
+                  <td className="text-sm">{String(d.payment_method || 'legacy').toUpperCase()}</td>
+                  <td>
+                    {pStatus === 'refunded'
+                      ? <span className="badge badge-neutral">Refunded</span>
+                      : <span className="badge badge-verified">Paid</span>}
+                  </td>
+                  <td className="mono text-sm">{d.anomaly_score?.toFixed?.(3) ?? '—'}</td>
+                  <td><span className={`badge ${riskCls}`}>{risk}</span></td>
+                  <td>
+                    {reasons.length > 0 ? (
+                      <div className="flex gap-8" style={{ flexWrap: 'wrap' }}>
+                        {reasons.map((c) => (
+                          <span key={c} className="badge badge-neutral">{REASON_LABELS[c] || c}</span>
+                        ))}
+                      </div>
+                    ) : <span className="text-faint text-sm">—</span>}
+                  </td>
+                  <td>
+                    {d.review_status === 'cleared'
+                      ? <span className="badge badge-verified">Cleared</span>
+                      : d.is_suspicious
+                        ? <span className="badge badge-pending">Pending Review</span>
+                        : <span className="badge badge-verified">Normal</span>}
+                  </td>
+                  <td className="text-sm text-dim">{new Date(d.donated_at).toLocaleDateString()}</td>
+                  <td>
+                    <HashChip
+                      hash={d.tx_hash || ''}
+                      href={d.tx_hash ? `${ETHERSCAN_BASE}${d.tx_hash}` : undefined}
+                      prefixLength={8}
+                      suffixLength={4}
+                    />
+                  </td>
+                  <td>
+                    <div className="flex gap-8">
+                      {d.is_suspicious ? (
+                        <button type="button" className="btn btn-verified btn-sm" onClick={() => review(d.id, 'clear')}>Clear Flag</button>
+                      ) : (
+                        <button type="button" className="btn btn-outline btn-sm" onClick={() => review(d.id, 'flag')}>Flag</button>
+                      )}
+                      {pStatus === 'paid' && (
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => setRefundTarget(d)}>Refund</button>
+                      )}
                     </div>
-                  ) : <span className="text-faint text-sm">—</span>}
-                </td>
-                <td>
-                  {d.review_status === 'cleared'
-                    ? <span className="badge badge-verified">Cleared</span>
-                    : d.is_suspicious
-                      ? <span className="badge badge-pending">Pending Review</span>
-                      : <span className="badge badge-verified">Normal</span>}
-                </td>
-                <td className="text-sm text-dim">{new Date(d.donated_at).toLocaleDateString()}</td>
-                <td>
-                  {d.tx_hash ? (
-                    <a href={`${ETHERSCAN_BASE}${d.tx_hash}`} target="_blank" rel="noreferrer" className="hash-chip">
-                      <span className="dot" />{d.tx_hash.slice(0, 10)}… ↗
-                    </a>
-                  ) : <span className="text-faint text-sm">—</span>}
-                </td>
-                <td>
-                  <div className="flex gap-8">
-                    {d.is_suspicious ? (
-                      <button className="btn btn-verified btn-sm" onClick={() => review(d.id, 'clear')}>Clear Flag</button>
-                    ) : (
-                      <button className="btn btn-outline btn-sm" onClick={() => review(d.id, 'flag')}>Flag</button>
-                    )}
-                    {pStatus === 'paid' && (
-                      <button className="btn btn-danger btn-sm" onClick={() => refundDonation(d.id)}>Refund</button>
-                    )}
-                  </div>
-                </td>
-              </tr>
+                  </td>
+                </tr>
               )
             })}
-            {rows?.length === 0 && (
+            {rows.length === 0 && (
               <tr><td colSpan={12} className="text-center text-faint" style={{ padding: 24 }}>No matching donations found.</td></tr>
             )}
           </tbody>
         </table>
       </div>
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} totalItems={rows.length} onPageChange={setPage} />
+
+      <ConfirmModal
+        open={Boolean(refundTarget)}
+        title="Confirm Donation Refund"
+        message={`Refund donation #${refundTarget?.id || ''} (${refundTarget ? formatDonationAmount(refundTarget, null) : ''}) and deduct it from "${refundTarget?.campaign_title || ''}"?`}
+        confirmLabel="Refund Donation"
+        tone="danger"
+        busy={refundBusy}
+        onConfirm={confirmRefundDonation}
+        onCancel={() => setRefundTarget(null)}
+      />
     </div>
   )
 }
 
-function PaymentsTab({ onChange }) {
+function PaymentsTab({ onChange, showToast }) {
   const [statusFilter, setStatusFilter] = useState('')
   const [rows, setRows] = useState(null)
+  const [page, setPage] = useState(1)
+  const [refundTarget, setRefundTarget] = useState(null)
+  const [refundBusy, setRefundBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
-  const load = () => {
+  const load = useCallback(() => {
     api.get(`/api/admin/payments${statusFilter ? `?status=${statusFilter}` : ''}`)
-      .then(({ data }) => { setRows(data); setErr('') })
+      .then(({ data }) => { setRows(data || []); setErr('') })
       .catch((e) => setErr(e.response?.data?.error || 'Could not load payments.'))
-  }
-  useEffect(() => { load() }, [statusFilter])
+  }, [statusFilter])
 
-  const refundPayment = async (paymentId) => {
+  useEffect(() => { setPage(1); load() }, [load])
+
+  const confirmRefundPayment = async () => {
+    if (!refundTarget) return
+    setRefundBusy(true)
     setMsg('')
     setErr('')
     try {
-      const { data } = await api.post(`/api/admin/payments/${paymentId}/refund`, { reason: 'Admin initiated refund' })
-      setMsg(`Payment #${paymentId} refunded${data.refund_id ? ` (${data.refund_id})` : ''}.`)
+      const { data } = await api.post(`/api/admin/payments/${refundTarget.id}/refund`, { reason: 'Admin initiated refund' })
+      const text = `Payment #${refundTarget.id} refunded${data.refund_id ? ` (${data.refund_id})` : ''}.`
+      setMsg(text)
+      showToast?.({ type: 'warning', title: 'Payment refunded', message: text })
+      setRefundTarget(null)
       load()
       onChange?.()
     } catch (e) {
       setErr(e.response?.data?.error || 'Could not process refund.')
+      setRefundTarget(null)
+    } finally {
+      setRefundBusy(false)
     }
   }
 
@@ -395,14 +862,20 @@ function PaymentsTab({ onChange }) {
     return <span className="badge badge-neutral">{st}</span>
   }
 
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={4} columns={7} />
+
+  const visible = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
   return (
-    <div>
+    <div className="flex-col gap-16">
       {msg && <Alert type="success">{msg}</Alert>}
       {err && <Alert type="danger">{err}</Alert>}
-      <div className="flex gap-8 mb-16" style={{ flexWrap: 'wrap' }}>
+      <div className="flex gap-8" style={{ flexWrap: 'wrap' }}>
         {['', 'pending', 'paid', 'failed', 'cancelled', 'refunded'].map((st) => (
           <button
             key={st || 'all'}
+            type="button"
             className={`btn btn-sm ${statusFilter === st ? 'btn-primary' : 'btn-outline'}`}
             onClick={() => setStatusFilter(st)}
           >
@@ -410,11 +883,11 @@ function PaymentsTab({ onChange }) {
           </button>
         ))}
       </div>
-      <div className="card table-scroll">
+      <div className="glass-card table-scroll">
         <table className="data-table">
           <thead><tr><th>Donor</th><th>Campaign</th><th>Amount</th><th>Method</th><th>Status</th><th>Order / Payment ID</th><th>Notes</th><th>Date</th><th>Action</th></tr></thead>
           <tbody>
-            {rows?.map((p) => (
+            {visible.map((p) => (
               <tr key={p.id}>
                 <td>{p.donor_name}</td>
                 <td>{p.campaign_title}</td>
@@ -429,33 +902,48 @@ function PaymentsTab({ onChange }) {
                 <td className="text-sm text-dim">{new Date(p.created_at).toLocaleDateString()}</td>
                 <td>
                   {p.status === 'paid' && (
-                    <button className="btn btn-danger btn-sm" onClick={() => refundPayment(p.id)}>Refund</button>
+                    <button type="button" className="btn btn-danger btn-sm" onClick={() => setRefundTarget(p)}>Refund</button>
                   )}
                 </td>
               </tr>
             ))}
-            {rows?.length === 0 && (
+            {rows.length === 0 && (
               <tr><td colSpan={9} className="text-center text-faint" style={{ padding: 24 }}>No payment transactions match this filter.</td></tr>
             )}
           </tbody>
         </table>
       </div>
+
+      <PaginationBar page={page} pageSize={PAGE_SIZE} totalItems={rows.length} onPageChange={setPage} />
+
+      <ConfirmModal
+        open={Boolean(refundTarget)}
+        title="Confirm Payment Refund"
+        message={`Issue an administrator refund for payment #${refundTarget?.id || ''} (${refundTarget?.provider_order_id || ''})?`}
+        confirmLabel="Confirm Refund"
+        tone="danger"
+        busy={refundBusy}
+        onConfirm={confirmRefundPayment}
+        onCancel={() => setRefundTarget(null)}
+      />
     </div>
   )
 }
 
-function RiskQueueTab({ onChange }) {
+function RiskQueueTab({ onChange, showToast }) {
   const [rows, setRows] = useState(null)
   const [pendingOnly, setPendingOnly] = useState(false)
+  const [page, setPage] = useState(1)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
-  const load = () => {
+  const load = useCallback(() => {
     api.get(`/api/admin/risk-events${pendingOnly ? '?status=pending_review' : ''}`)
-      .then(({ data }) => { setRows(data); setErr('') })
+      .then(({ data }) => { setRows(data || []); setErr('') })
       .catch((e) => setErr(e.response?.data?.error || 'Could not load fraud risk events.'))
-  }
-  useEffect(() => { load() }, [pendingOnly])
+  }, [pendingOnly])
+
+  useEffect(() => { setPage(1); load() }, [load])
 
   const reviewEvent = async (id, action) => {
     setMsg('')
@@ -463,6 +951,7 @@ function RiskQueueTab({ onChange }) {
     try {
       const { data } = await api.post(`/api/admin/risk-events/${id}/review`, { action })
       setMsg(data.message)
+      showToast?.({ type: 'success', title: `Risk event ${action}`, message: data.message })
       load()
       onChange?.()
     } catch (e) {
@@ -470,24 +959,29 @@ function RiskQueueTab({ onChange }) {
     }
   }
 
+  if (err && !rows) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={4} columns={7} />
+
+  const visible = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
   return (
-    <div>
+    <div className="flex-col gap-16">
       {msg && <Alert type="success">{msg}</Alert>}
       {err && <Alert type="danger">{err}</Alert>}
-      <div className="flex-between mb-16" style={{ gap: 12, flexWrap: 'wrap' }}>
+      <div className="flex-between" style={{ gap: 12, flexWrap: 'wrap' }}>
         <p className="text-sm text-dim" style={{ margin: 0 }}>
           Risk events record behavioral reason codes and timestamps for human review without treating automated scores as proof of fraud.
         </p>
         <div className="flex gap-8">
-          <button className={`btn btn-sm ${!pendingOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setPendingOnly(false)}>All Events</button>
-          <button className={`btn btn-sm ${pendingOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setPendingOnly(true)}>Pending Review</button>
+          <button type="button" className={`btn btn-sm ${!pendingOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setPendingOnly(false)}>All Events</button>
+          <button type="button" className={`btn btn-sm ${pendingOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setPendingOnly(true)}>Pending Review</button>
         </div>
       </div>
-      <div className="card table-scroll">
+      <div className="glass-card table-scroll">
         <table className="data-table">
           <thead><tr><th>Time</th><th>Entity</th><th>Account</th><th>Risk</th><th>Reason Codes</th><th>Status</th><th>Review</th></tr></thead>
           <tbody>
-            {rows?.map((r) => {
+            {visible.map((r) => {
               const riskCls = r.risk_level === 'High' ? 'badge-danger' : r.risk_level === 'Medium' ? 'badge-pending' : 'badge-verified'
               return (
                 <tr key={r.id}>
@@ -512,37 +1006,38 @@ function RiskQueueTab({ onChange }) {
                   <td>
                     <div className="flex gap-8">
                       {r.review_status !== 'cleared' && (
-                        <button className="btn btn-verified btn-sm" onClick={() => reviewEvent(r.id, 'clear')}>Clear</button>
+                        <button type="button" className="btn btn-verified btn-sm" onClick={() => reviewEvent(r.id, 'clear')}>Clear</button>
                       )}
                       {r.review_status !== 'confirmed' && (
-                        <button className="btn btn-outline btn-sm" onClick={() => reviewEvent(r.id, 'confirm')}>Confirm</button>
+                        <button type="button" className="btn btn-outline btn-sm" onClick={() => reviewEvent(r.id, 'confirm')}>Confirm</button>
                       )}
                     </div>
                   </td>
                 </tr>
               )
             })}
-            {rows?.length === 0 && (
+            {rows.length === 0 && (
               <tr><td colSpan={7} className="text-center text-faint" style={{ padding: 24 }}>No matching risk events found.</td></tr>
             )}
           </tbody>
         </table>
       </div>
+      <PaginationBar page={page} pageSize={PAGE_SIZE} totalItems={rows.length} onPageChange={setPage} />
     </div>
   )
 }
 
-function AlertsTab({ onChange }) {
+function AlertsTab({ onChange, showToast }) {
   const [rows, setRows] = useState(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
-  const load = () => {
+  const load = useCallback(() => {
     api.get('/api/notifications')
-      .then(({ data }) => { setRows(data); setErr('') })
+      .then(({ data }) => { setRows(data || []); setErr('') })
       .catch((e) => setErr(e.response?.data?.error || 'Could not load alerts.'))
-  }
-  useEffect(() => { load() }, [])
+  }, [])
+  useEffect(() => { load() }, [load])
 
   const markRead = async (id) => {
     await api.post(`/api/notifications/${id}/read`)
@@ -554,6 +1049,7 @@ function AlertsTab({ onChange }) {
     setBusy(true)
     try {
       await api.post('/api/notifications/read-all')
+      showToast?.({ type: 'info', title: 'Alerts acknowledged', message: 'All admin alerts marked as read.' })
       load()
       onChange?.()
     } finally {
@@ -561,10 +1057,10 @@ function AlertsTab({ onChange }) {
     }
   }
 
-  if (err) return <Alert type="danger">{err}</Alert>
-  if (!rows) return <p className="text-dim">Loading…</p>
+  if (err) return <ErrorState message={err} onRetry={load} />
+  if (!rows) return <SkeletonTable rows={3} columns={3} />
   if (rows.length === 0) {
-    return <div className="empty-state card"><div className="icon">🔔</div><p>No security or fraud alerts yet.</p></div>
+    return <EmptyState icon="🔔" title="No security alerts" message="No security or fraud alerts recorded yet." />
   }
   const hasUnread = rows.some((n) => !n.is_read)
 
@@ -579,7 +1075,20 @@ function AlertsTab({ onChange }) {
         </div>
       )}
       {rows.map((n) => (
-        <div key={n.id} className={`notif-card ${n.type}`} onClick={() => !n.is_read && markRead(n.id)} style={{ cursor: n.is_read ? 'default' : 'pointer', opacity: n.is_read ? 0.8 : 1 }}>
+        <div
+          key={n.id}
+          role={n.is_read ? undefined : 'button'}
+          tabIndex={n.is_read ? undefined : 0}
+          className={`notif-card ${n.type}`}
+          onClick={() => !n.is_read && markRead(n.id)}
+          onKeyDown={(e) => {
+            if (!n.is_read && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault()
+              markRead(n.id)
+            }
+          }}
+          style={{ cursor: n.is_read ? 'default' : 'pointer', opacity: n.is_read ? 0.8 : 1 }}
+        >
           <div style={{ flex: 1 }}>
             <div className="notif-title">{!n.is_read && '● '}{n.title}</div>
             <div className="notif-msg">{n.message}</div>
@@ -587,283 +1096,6 @@ function AlertsTab({ onChange }) {
           </div>
         </div>
       ))}
-    </div>
-  )
-}
-
-function UsersTab({ onChange }) {
-  const [users, setUsers] = useState(null)
-  const [blocks, setBlocks] = useState(null)
-  const [search, setSearch] = useState('')
-  const [notifyTarget, setNotifyTarget] = useState(null)
-  const [notifyMsg, setNotifyMsg] = useState('')
-  const [feedback, setFeedback] = useState('')
-  const [err, setErr] = useState('')
-
-  const load = () => {
-    Promise.all([
-      api.get('/api/admin/users'),
-      api.get('/api/admin/login-blocks'),
-    ]).then(([uRes, bRes]) => {
-      setUsers(uRes.data)
-      setBlocks(bRes.data)
-      setErr('')
-    }).catch((e) => setErr(e.response?.data?.error || 'Could not load users.'))
-  }
-  useEffect(() => { load() }, [])
-
-  const unblock = async (blockId) => {
-    setFeedback('')
-    setErr('')
-    try {
-      const { data } = await api.post(`/api/admin/login-blocks/${blockId}/unblock`)
-      setFeedback(data.message)
-      load()
-      onChange?.()
-    } catch (e) {
-      setErr(e.response?.data?.error || 'Could not unblock user.')
-    }
-  }
-
-  const sendNotify = async (userId) => {
-    if (!notifyMsg.trim()) return
-    setFeedback('')
-    setErr('')
-    try {
-      await api.post(`/api/admin/notify/${userId}`, { title: 'Message from Admin', message: notifyMsg })
-      setFeedback('Notification sent to user.')
-      setNotifyMsg('')
-      setNotifyTarget(null)
-    } catch (e) {
-      setErr(e.response?.data?.error || 'Could not send notification.')
-    }
-  }
-
-  const filteredUsers = users?.filter((u) => {
-    if (!search.trim()) return true
-    const q = search.trim().toLowerCase()
-    return u.username.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)
-  })
-
-  return (
-    <div className="flex-col gap-24">
-      {feedback && <Alert type="success">{feedback}</Alert>}
-      {err && <Alert type="danger">{err}</Alert>}
-
-      {blocks && blocks.length > 0 && (
-        <div className="card card-pad">
-          <h3 style={{ fontSize: 15 }}>🚫 Login Blocked ({blocks.length})</h3>
-          {blocks.map((b) => (
-            <div key={b.id} className="flex-between mt-16" style={{ fontSize: 13.5, gap: 12, flexWrap: 'wrap' }}>
-              <div>
-                <span>{b.username} <span className="text-faint">({b.email})</span> — until {new Date(b.blocked_until).toLocaleString()}</span>
-                {b.reason && <div className="text-sm text-dim">{b.reason}</div>}
-              </div>
-              <button className="btn btn-outline btn-sm" onClick={() => unblock(b.id)}>Unblock</button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="flex-between">
-        <input
-          type="search"
-          className="search-input"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter users by username or email…"
-        />
-      </div>
-
-      <div className="card table-scroll">
-        <table className="data-table">
-          <thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Profile</th><th>Donations</th><th>Status</th><th>Joined</th><th></th></tr></thead>
-          <tbody>
-            {filteredUsers?.map((u) => (
-              <tr key={u.id}>
-                <td>{u.username}</td>
-                <td className="text-sm text-dim">{u.email}</td>
-                <td>{u.is_admin ? <span className="badge badge-neutral">Admin</span> : <span className="badge badge-neutral">User</span>}</td>
-                <td>{u.profile_complete ? <span className="badge badge-verified">Complete</span> : <span className="badge badge-neutral">Partial</span>}</td>
-                <td>{u.donation_count}</td>
-                <td>{u.currently_blocked ? <span className="badge badge-danger">Blocked</span> : <span className="badge badge-verified">OK</span>}</td>
-                <td className="text-sm text-dim">{new Date(u.created_at).toLocaleDateString()}</td>
-                <td>
-                  {notifyTarget === u.id ? (
-                    <div className="flex gap-8">
-                      <input style={{ width: 160, padding: '5px 8px', fontSize: 12.5, border: '1px solid var(--line)', borderRadius: 6 }}
-                        value={notifyMsg} onChange={(e) => setNotifyMsg(e.target.value)} placeholder="Message…" />
-                      <button className="btn btn-primary btn-sm" onClick={() => sendNotify(u.id)}>Send</button>
-                      <button className="btn btn-outline btn-sm" onClick={() => { setNotifyTarget(null); setNotifyMsg('') }}>✕</button>
-                    </div>
-                  ) : (
-                    <button className="btn btn-outline btn-sm" onClick={() => setNotifyTarget(u.id)}>Message</button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  )
-}
-
-function KeystrokeLogsTab() {
-  const [rows, setRows] = useState(null)
-  const [suspiciousOnly, setSuspiciousOnly] = useState(false)
-  const [err, setErr] = useState('')
-
-  useEffect(() => {
-    api.get('/api/admin/keystroke-logs')
-      .then(({ data }) => { setRows(data); setErr('') })
-      .catch((e) => setErr(e.response?.data?.error || 'Could not load keystroke logs.'))
-  }, [])
-
-  const visible = rows ? (suspiciousOnly ? rows.filter((r) => r.is_suspicious) : rows) : null
-
-  const statusBadge = (r) => {
-    const st = r.match_status || (r.is_suspicious ? 'suspicious' : 'match')
-    if (st === 'suspicious' || r.is_suspicious) return <span className="badge badge-danger">Suspicious</span>
-    if (st === 'uncertain') return <span className="badge badge-pending">Uncertain</span>
-    if (st === 'fallback') return <span className="badge badge-neutral">Fallback</span>
-    if (st === 'auth_failed') return <span className="badge badge-danger">Auth Failed</span>
-    if (st === 'enrolled') return <span className="badge badge-verified">Enrolled</span>
-    return <span className="badge badge-verified">Match</span>
-  }
-
-  return (
-    <div>
-      {err && <Alert type="danger">{err}</Alert>}
-      <div className="flex-between mb-16" style={{ gap: 12, flexWrap: 'wrap' }}>
-        <p className="text-sm text-dim" style={{ margin: 0 }}>
-          Each login/register attempt is verified with a SHA-256 proof-of-work before storage.
-          Passwords and raw keystrokes are never stored — only aggregate timing metrics, outcome status, and the PoW hash.
-        </p>
-        <div className="flex gap-8">
-          <button className={`btn btn-sm ${!suspiciousOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setSuspiciousOnly(false)}>All Logs</button>
-          <button className={`btn btn-sm ${suspiciousOnly ? 'btn-primary' : 'btn-outline'}`} onClick={() => setSuspiciousOnly(true)}>Suspicious Only</button>
-        </div>
-      </div>
-      <div className="card table-scroll">
-        <table className="data-table">
-          <thead><tr><th>Time</th><th>User</th><th>Event</th><th>Keys</th><th>Dwell (ms)</th><th>Flight (ms)</th><th>Pauses / Typos / Long</th><th>Distance</th><th>Outcome</th><th>PoW Hash</th></tr></thead>
-          <tbody>
-            {visible?.map((r) => (
-              <tr key={r.id}>
-                <td className="text-sm text-dim">{new Date(r.created_at).toLocaleString()}</td>
-                <td>{r.username || r.email_attempt}</td>
-                <td><span className="badge badge-neutral">{r.event_type}</span></td>
-                <td>{r.key_count}</td>
-                <td className="mono">{r.avg_dwell_ms?.toFixed?.(1) ?? '—'}</td>
-                <td className="mono">{r.avg_flight_ms?.toFixed?.(1) ?? '—'}</td>
-                <td className="mono text-sm">{r.pause_count ?? 0} / {r.backspace_count ?? 0} / {r.long_press_count ?? 0}</td>
-                <td className="mono">{r.distance_score?.toFixed?.(3) ?? '—'}</td>
-                <td>{statusBadge(r)}</td>
-                <td><span className="hash-chip"><span className="dot" />{r.pow_hash?.slice(0, 12)}…</span></td>
-              </tr>
-            ))}
-            {visible?.length === 0 && (
-              <tr><td colSpan={10} className="text-center text-faint" style={{ padding: 24 }}>No matching keystroke logs.</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  )
-}
-
-function BlockchainTab() {
-  const [data, setData] = useState(null)
-  const [err, setErr] = useState('')
-
-  const load = () => {
-    api.get('/api/admin/blockchain')
-      .then(({ data }) => { setData(data); setErr('') })
-      .catch((e) => setErr(e.response?.data?.error || 'Could not load blockchain telemetry.'))
-  }
-  useEffect(() => { load() }, [])
-
-  if (err) return <Alert type="danger">{err}</Alert>
-  if (!data) return <p className="text-dim">Loading…</p>
-
-  return (
-    <div className="flex-col gap-24">
-      {!data.chain_stats.connected && (
-        <Alert type="info">
-          <div>
-            <strong>Blockchain off-chain mode</strong> ({data.status_error || 'not connected'}). Set{' '}
-            <code>BLOCKCHAIN_ENABLED=True</code> and configure your Alchemy Sepolia RPC URL, wallet key, and deployed{' '}
-            <code>DonationStorage.sol</code> address in <code>backend/.env</code> to write live on-chain records.
-          </div>
-        </Alert>
-      )}
-
-      <div className="stat-strip">
-        <div className="stat-cell"><div className="stat-num">{data.chain_stats.total || 0}</div><div className="stat-label">On-chain donations</div></div>
-        <div className="stat-cell"><div className="stat-num">{data.chain_stats.suspicious || 0}</div><div className="stat-label">Flagged on-chain</div></div>
-        <div className="stat-cell"><div className="stat-num">{data.wallet_balance ?? '—'}</div><div className="stat-label">Wallet balance (ETH)</div></div>
-        <div className="stat-cell"><div className="stat-num">{data.chain_stats.block || '—'}</div><div className="stat-label">Latest block</div></div>
-      </div>
-
-      <div className="card card-pad flex-between" style={{ flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h3 style={{ fontSize: 15 }}>Smart Contract</h3>
-          <p className="text-sm text-dim mono mt-8" style={{ marginBottom: 4 }}>{data.contract_address || 'Not deployed yet'}</p>
-          <p className="text-sm text-dim" style={{ margin: 0 }}>Network: {data.chain_stats.network || 'Sepolia Testnet (not connected)'}</p>
-        </div>
-        <button type="button" className="btn btn-outline btn-sm" onClick={load}>Refresh Chain State</button>
-      </div>
-
-      <div>
-        <h3 style={{ fontSize: 16 }}>Database On-Chain Records ({data.db_donations.length})</h3>
-        <div className="card table-scroll">
-          <table className="data-table">
-            <thead><tr><th>Donor</th><th>Campaign</th><th>Amount</th><th>Status</th><th>Tx Hash</th></tr></thead>
-            <tbody>
-              {data.db_donations.map((d) => (
-                <tr key={d.id}>
-                  <td>{d.donor_name}</td>
-                  <td>{d.campaign_title}</td>
-                  <td className="mono">{formatDonationAmount(d, null)}</td>
-                  <td>{d.is_suspicious ? <span className="badge badge-pending">Suspicious</span> : <span className="badge badge-verified">Normal</span>}</td>
-                  <td>
-                    <a href={`${data.etherscan_base}${d.tx_hash}`} target="_blank" rel="noreferrer" className="hash-chip">
-                      <span className="dot" />{d.tx_hash.slice(0, 16)}… ↗
-                    </a>
-                  </td>
-                </tr>
-              ))}
-              {data.db_donations.length === 0 && (
-                <tr><td colSpan={5} className="text-center text-faint" style={{ padding: 24 }}>No on-chain donations yet.</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {data.chain_donations && data.chain_donations.length > 0 && (
-        <div>
-          <h3 style={{ fontSize: 16 }}>Smart Contract Ledger (`getAllDonations`) ({data.chain_donations.length})</h3>
-          <div className="card table-scroll">
-            <table className="data-table">
-              <thead><tr><th>Tx ID</th><th>Campaign</th><th>Amount</th><th>ML Score</th><th>Status</th><th>Block Time</th></tr></thead>
-              <tbody>
-                {data.chain_donations.map((cd, idx) => (
-                  <tr key={`${cd.transactionId}-${idx}`}>
-                    <td className="mono">#{cd.transactionId}</td>
-                    <td>{cd.campaign}</td>
-                    <td className="mono">{formatDonationAmount(cd, null)}</td>
-                    <td className="mono text-sm">{cd.fraudScore.toFixed(4)}</td>
-                    <td>{cd.isSuspicious ? <span className="badge badge-pending">Suspicious</span> : <span className="badge badge-verified">Normal</span>}</td>
-                    <td className="text-sm text-dim">{new Date(cd.timestamp * 1000).toLocaleString()}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

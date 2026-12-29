@@ -68,6 +68,9 @@ _PLACEHOLDER_MARKERS = (
     "REPLACE-WITH",
     "CHANGE-ME",
     "CHANGE_ME",
+    "CHANGE-THIS",
+    "CHANGE_THIS",
+    "DEV-ONLY-INSECURE",
 )
 
 _PAYMENT_SCHEMA_VERIFIED = False
@@ -104,9 +107,56 @@ def is_sandbox_mode():
     return bool(Config.DEBUG or Config.ALLOW_SANDBOX_IN_PRODUCTION or in_testing)
 
 
+def get_secret_separation_error():
+    """Ensure sandbox, live Razorpay, webhook, and auth secrets never reuse the same secret."""
+    if is_sandbox_mode():
+        sandbox_secret = (Config.SANDBOX_PAYMENT_SECRET or "").strip()
+        if not sandbox_secret or is_placeholder_secret(sandbox_secret):
+            return None
+        auth_secrets = {
+            s
+            for s in ((Config.SECRET_KEY or "").strip(), (Config.JWT_SECRET_KEY or "").strip())
+            if s
+        }
+        if sandbox_secret in auth_secrets:
+            return (
+                "SANDBOX_PAYMENT_SECRET must not match authentication SECRET_KEY or JWT_SECRET_KEY."
+            )
+        live_secrets = {
+            s
+            for s in ((Config.RAZORPAY_KEY_SECRET or "").strip(), (Config.RAZORPAY_WEBHOOK_SECRET or "").strip())
+            if s and not is_placeholder_secret(s)
+        }
+        if sandbox_secret in live_secrets:
+            return (
+                "SANDBOX_PAYMENT_SECRET must not match production/test Razorpay secrets."
+            )
+        return None
+
+    key_secret = (Config.RAZORPAY_KEY_SECRET or "").strip()
+    if not key_secret or is_placeholder_secret(key_secret):
+        return None
+    auth_secrets = {
+        s
+        for s in ((Config.SECRET_KEY or "").strip(), (Config.JWT_SECRET_KEY or "").strip())
+        if s
+    }
+    if key_secret in auth_secrets:
+        return "RAZORPAY_KEY_SECRET must not match authentication SECRET_KEY or JWT_SECRET_KEY."
+    sandbox_secret = (Config.SANDBOX_PAYMENT_SECRET or "").strip()
+    if sandbox_secret and not is_placeholder_secret(sandbox_secret) and key_secret == sandbox_secret:
+        return "RAZORPAY_KEY_SECRET must not match SANDBOX_PAYMENT_SECRET."
+    webhook_secret = (Config.RAZORPAY_WEBHOOK_SECRET or "").strip()
+    if webhook_secret and not is_placeholder_secret(webhook_secret) and key_secret == webhook_secret:
+        return "RAZORPAY_KEY_SECRET and RAZORPAY_WEBHOOK_SECRET must use distinct values."
+    return None
+
+
 def get_signing_secret(explicit_secret=None):
     if explicit_secret is not None:
         return explicit_secret
+    if get_secret_separation_error():
+        return ""
     if is_sandbox_mode():
         return (Config.SANDBOX_PAYMENT_SECRET or "").strip()
     return (Config.RAZORPAY_KEY_SECRET or "").strip()
@@ -122,15 +172,20 @@ def get_gateway_status():
     webhook_configured = (not is_placeholder_secret(webhook_secret)) or (not is_placeholder_secret(fallback_webhook))
 
     if is_sandbox_mode():
+        sep_err = get_secret_separation_error()
         sandbox_secret = (Config.SANDBOX_PAYMENT_SECRET or "").strip()
         missing = ["SANDBOX_PAYMENT_SECRET"] if is_placeholder_secret(sandbox_secret) else []
-        configured = len(missing) == 0
+        configured = (len(missing) == 0) and (sep_err is None)
         config_msg = (
-            None
-            if configured
+            sep_err
+            if sep_err
             else (
-                "Sandbox demo payment mode requires SANDBOX_PAYMENT_SECRET to be set in "
-                "backend/.env (without placeholder text)."
+                None
+                if configured
+                else (
+                    "Sandbox demo payment mode requires SANDBOX_PAYMENT_SECRET to be set in "
+                    "backend/.env (without placeholder text)."
+                )
             )
         )
         return {
@@ -153,14 +208,19 @@ def get_gateway_status():
     if is_placeholder_secret(key_secret):
         missing.append("RAZORPAY_KEY_SECRET")
 
-    configured = len(missing) == 0
+    sep_err = get_secret_separation_error()
+    configured = (len(missing) == 0) and (sep_err is None)
     config_msg = (
-        None
-        if configured
+        sep_err
+        if sep_err
         else (
-            "Payment gateway is not configured yet. Ask the administrator to set valid "
-            + " and ".join(missing)
-            + " values in backend/.env to process INR payments (or enable PAYMENT_GATEWAY_MODE=sandbox for free offline demos)."
+            None
+            if configured
+            else (
+                "Payment gateway is not configured yet. Ask the administrator to set valid "
+                + " and ".join(missing)
+                + " values in backend/.env to process INR payments (or enable PAYMENT_GATEWAY_MODE=sandbox for free offline demos)."
+            )
         )
     )
 
@@ -383,6 +443,10 @@ def simulate_sandbox_payment(order_id, payment_method, amount_paise, currency, o
     if not is_sandbox_mode():
         raise PaymentGatewayError("Sandbox simulator is disabled.", status_code=403, code="sandbox_disabled")
 
+    sep_err = get_secret_separation_error()
+    if sep_err:
+        raise PaymentGatewayError(sep_err, status_code=503, code="secret_separation_violation")
+
     secret = get_signing_secret()
     if is_placeholder_secret(secret):
         raise PaymentGatewayError(
@@ -508,6 +572,10 @@ def refund_provider_payment(payment_id, amount_paise=None, notes=None):
 
 def verify_checkout_signature(order_id, payment_id, signature, secret=None):
     """Verify Checkout HMAC-SHA256 signature (`order_id|payment_id`)."""
+    if secret is None:
+        sep_err = get_secret_separation_error()
+        if sep_err:
+            return False, sep_err, 503
     active_secret = get_signing_secret(secret)
     if is_placeholder_secret(active_secret):
         return False, "Payment gateway verification secret is not configured.", 503

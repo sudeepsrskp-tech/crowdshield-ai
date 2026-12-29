@@ -1,7 +1,10 @@
 # app.py - Main Flask application entrypoint.
 # This is a JSON REST API only (the React app in /frontend is the UI).
 
-from flask import Flask, jsonify
+from datetime import timedelta
+import logging
+
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 from config import Config
@@ -15,19 +18,40 @@ from routes.notifications import notifications_bp
 from routes.payments import payments_bp
 import payment_gateway as pg
 
+_logger = logging.getLogger("crowdshield.flask")
+_INSECURE_SECRET_MARKERS = ("DEV-ONLY-INSECURE", "CHANGE-THIS", "REPLACE-WITH", "YOUR_")
+
+
+def _allowed_origins() -> list[str]:
+    return [o.strip().rstrip("/") for o in str(Config.FRONTEND_ORIGIN or "").split(",") if o.strip()]
+
 
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
     app.secret_key = Config.SECRET_KEY
 
-    # Session cookie config for cross-origin dev (React on :5173, Flask on :5000)
+    if not Config.DEBUG and any(m in str(Config.SECRET_KEY).upper() for m in _INSECURE_SECRET_MARKERS):
+        _logger.warning("SECRET_KEY is using a placeholder value in non-debug mode; set a strong random SECRET_KEY.")
+
+    # Hardened session cookie flags (Secure active when FLASK_DEBUG=False behind HTTPS)
     app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=False,  # set True in production behind HTTPS
+        SESSION_COOKIE_SECURE=not Config.DEBUG,
+        PERMANENT_SESSION_LIFETIME=timedelta(minutes=max(int(Config.JWT_EXPIRE_MINUTES), 1)),
     )
 
-    CORS(app, supports_credentials=True, origins=[Config.FRONTEND_ORIGIN])
+    allowed = _allowed_origins() or ["http://localhost:5173"]
+    CORS(app, supports_credentials=True, origins=allowed)
+
+    @app.before_request
+    def _verify_origin_on_mutations():
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path != "/api/payments/webhook":
+            origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and origin not in allowed:
+                return jsonify({"error": "Cross-origin request rejected by CSRF policy."}), 403
+        return None
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(campaigns_bp)

@@ -1,14 +1,24 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import api from '../api'
 import { useAuth } from '../context/AuthContext'
 import { useKeystroke, solvePow } from '../hooks/useKeystroke'
 import Alert from '../components/Alert'
+import PasswordField from '../components/PasswordField'
+import { useToast } from '../components/ui'
 
 export default function Register() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const navigate = useNavigate()
   const keystroke = useKeystroke()
+  const redirectTimerRef = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current)
+    }
+  }, [])
 
   const [form, setForm] = useState({ username: '', email: '', password: '', confirm: '' })
   const [powDifficulty, setPowDifficulty] = useState(4)
@@ -31,7 +41,7 @@ export default function Register() {
 
   const update = (k) => (e) => {
     const val = e.target.value
-    setForm({ ...form, [k]: val })
+    setForm((prev) => ({ ...prev, [k]: val }))
     if (k === 'password' && val === '') keystroke.reset()
   }
 
@@ -66,7 +76,12 @@ export default function Register() {
         pow_nonce: nonce,
       })
       setSuccess('Account created! Your typing pattern was saved as your security baseline. Redirecting to login…')
-      setTimeout(() => navigate('/login'), 1600)
+      showToast({
+        type: 'success',
+        title: 'Account created',
+        message: 'Biometric typing baseline enrolled securely.',
+      })
+      redirectTimerRef.current = setTimeout(() => navigate('/login'), 1600)
     } catch (err) {
       setError(err.response?.data?.error || 'Something went wrong. Please try again.')
       keystroke.reset()
@@ -76,50 +91,94 @@ export default function Register() {
     }
   }
 
+  const hasAccountInfo = form.username.trim().length >= 2 && form.email.includes('@')
+  const hasMinPassword = form.password.length >= 6
+  const passwordsMatch = form.confirm.length > 0 && form.password === form.confirm
+  const timingCount = keystroke.getFeatures().key_count
+
   return (
     <div className="auth-page">
       <div className="auth-card">
         <div className="auth-head">
-          <h1 style={{ fontSize: 26 }}>Create your account</h1>
-          <p className="text-dim text-sm">Join thousands funding ideas with verified, transparent donations.</p>
+          <div style={{ marginBottom: 10 }}>
+            <span className="badge badge-violet">Create Protected Account</span>
+          </div>
+          <h1 style={{ fontSize: 28 }}>Join CrowdShield AI</h1>
+          <p className="text-dim text-sm">Enroll with privacy-preserving keystroke dynamics and verified INR checkout.</p>
         </div>
 
-        <div className="card card-pad">
+        <div className="glass-card card-pad">
           {error && <Alert type="danger">{error}</Alert>}
           {success && <Alert type="success">{success}</Alert>}
 
           <form onSubmit={handleSubmit}>
             <div className="field">
-              <label>Username</label>
-              <input required value={form.username} onChange={update('username')} autoComplete="username" />
-            </div>
-            <div className="field">
-              <label>Email address</label>
-              <input type="email" required value={form.email} onChange={update('email')} autoComplete="email" />
-            </div>
-            <div className="field">
-              <label>Password</label>
+              <label htmlFor="register-username">Username</label>
               <input
-                type="password" required value={form.password} onChange={update('password')}
-                {...keystroke.bind()}
-                autoComplete="new-password"
+                id="register-username"
+                type="text"
+                required
+                value={form.username}
+                onChange={update('username')}
+                autoComplete="username"
+                placeholder="Choose a public creator/donor handle"
               />
-              <div className="field-hint">Type naturally — this rhythm becomes your login security baseline.</div>
             </div>
+
             <div className="field">
-              <label>Confirm password</label>
-              <input type="password" required value={form.confirm} onChange={update('confirm')} autoComplete="new-password" />
+              <label htmlFor="register-email">Email address</label>
+              <input
+                id="register-email"
+                type="email"
+                required
+                value={form.email}
+                onChange={update('email')}
+                autoComplete="email"
+                placeholder="you@example.com"
+              />
+            </div>
+
+            <PasswordField
+              id="register-password"
+              label="Password"
+              value={form.password}
+              onChange={update('password')}
+              autoComplete="new-password"
+              keystrokeBind={keystroke.bind()}
+            />
+            <div className="field-hint" style={{ marginTop: -12, marginBottom: 16 }}>
+              Type naturally — your timing metrics form your login baseline without storing raw characters.
+            </div>
+
+            <PasswordField
+              id="register-confirm"
+              label="Confirm password"
+              value={form.confirm}
+              onChange={update('confirm')}
+              autoComplete="new-password"
+            />
+
+            <div className="security-note" style={{ flexDirection: 'column', gap: 6, marginTop: 0, marginBottom: 18 }}>
+              <div className="flex-between w-full">
+                <span className="text-sm" style={{ fontWeight: 600, color: 'var(--ink)' }}>Enrollment Readiness</span>
+                <span className={`badge ${timingCount > 0 ? 'badge-verified' : 'badge-neutral'}`}>
+                  {timingCount > 0 ? `${timingCount} rhythm samples` : 'Waiting for typing'}
+                </span>
+              </div>
+              <div className="text-sm text-dim">
+                {hasAccountInfo ? '✓' : '○'} Username & email · {hasMinPassword ? '✓' : '○'} 6+ character password · {passwordsMatch ? '✓' : '○'} Password confirmation match
+              </div>
             </div>
 
             <button type="submit" className="btn btn-primary btn-block" disabled={busy}>
               {busy && <span className="spinner" />}
-              {stage === 'verifying' ? 'Verifying security proof…' : stage === 'creating' ? 'Creating account…' : 'Create Account'}
+              {stage === 'verifying' ? 'Solving security proof…' : stage === 'creating' ? 'Creating account…' : 'Create Account'}
             </button>
           </form>
         </div>
 
         <p className="auth-switch">
-          Already have an account? <Link to="/login" style={{ color: 'var(--ink)', fontWeight: 600 }}>Sign in</Link>
+          Already have an account? <Link to="/login" style={{ color: 'var(--forest)', fontWeight: 700 }}>Sign in →</Link>
         </p>
       </div>
     </div>
